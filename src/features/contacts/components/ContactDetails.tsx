@@ -11,7 +11,13 @@ import { ActionConfirmModal } from '@/components/ActionConfirmModal';
 import { CompanyInfoCard } from '@/features/contacts/components/CompanyInfoCard';
 import { ContactHeader } from '@/features/contacts/components/ContactHeader';
 import { ContactInfoCard } from '@/features/contacts/components/ContactInfoCard';
-import { EmailPromptModal } from '@/features/contacts/components/EmailPromptModal';
+import { ContactFieldPromptModal } from '@/features/contacts/components/ContactFieldPromptModal';
+import {
+  applyContactOverrides,
+  contactOverrideKey,
+  readContactOverride,
+  type ContactField,
+} from '@/lib/contactOverrides';
 import { IpPhoneSection } from '@/features/contacts/components/IpPhoneSection';
 import { useContact, useVcard } from '@/features/contacts/hooks/useContactData';
 import { useAppStore } from '@/store/useAppStore';
@@ -75,17 +81,17 @@ export function ContactDetails({
 
   const [isVsimOpen, setIsVsimOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
-  const [emailPromptOpen, setEmailPromptOpen] = useState(false);
+  const [promptField, setPromptField] = useState<ContactField | null>(null);
 
   const emailOverrides = useAppStore((state) => state.emailOverrides);
   const setEmailOverride = useAppStore((state) => state.setEmailOverride);
 
-  // A local email override takes priority over the mail attribute (which may be absent).
-  const effectiveEmail = contact ? (emailOverrides[contact.id] ?? contact.email) : undefined;
-  const contactWithEmail = useMemo<Contact | null>(
-    () => (contact ? { ...contact, email: effectiveEmail } : null),
-    [contact, effectiveEmail],
+  // Local overrides take priority over sparse AD attributes.
+  const effectiveContact = useMemo<Contact | null>(
+    () => (contact ? applyContactOverrides(contact, emailOverrides) : null),
+    [contact, emailOverrides],
   );
+  const effectiveEmail = effectiveContact?.email;
 
   const handleWrite = () => {
     if (effectiveEmail) {
@@ -94,20 +100,26 @@ export function ContactDetails({
     } else {
       // There is no email in AD — we offer to enter it manually, the software stays working.
       devLog('write', { contactId: contact?.id, email: null, prompt: true });
-      setEmailPromptOpen(true);
+      setPromptField('email');
     }
   };
 
-  const handleEmailSubmit = (email: string, remember: boolean) => {
-    if (remember && contact) {
-      setEmailOverride(contact.id, email);
+  const handleFieldSubmit = (value: string, remember: boolean) => {
+    if (!contact || !promptField) {
+      return;
     }
-    setEmailPromptOpen(false);
-    devLog('write', { contactId: contact?.id, email, manual: true, remember });
-    setPendingAction({ type: 'mailto', url: `mailto:${email}` });
+    if (remember) {
+      setEmailOverride(contactOverrideKey(contact.id, promptField), value);
+    }
+    const field = promptField;
+    setPromptField(null);
+    devLog('write', { contactId: contact.id, field, value, manual: true, remember });
+    if (field === 'email') {
+      setPendingAction({ type: 'mailto', url: `mailto:${value}` });
+    }
   };
 
-  const vcardValue = useVcard(contactWithEmail ?? null);
+  const vcardValue = useVcard(effectiveContact);
 
   if (isLoading) {
     return (
@@ -166,7 +178,7 @@ export function ContactDetails({
               </div>
 
               <ContactHeader
-                contact={contactWithEmail ?? contact}
+                contact={effectiveContact ?? contact}
                 onWrite={handleWrite}
                 onActionClick={(type, url) => {
                   devLog('action-request', { type, url });
@@ -174,16 +186,26 @@ export function ContactDetails({
                 }}
               />
 
-              <IpPhoneSection ipPhone={contact.ipPhone} fullIpPhone={contact.fullIpPhone} />
+              <IpPhoneSection
+                ipPhone={effectiveContact?.ipPhone}
+                fullIpPhone={effectiveContact?.fullIpPhone}
+                onPrompt={setPromptField}
+              />
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 sm:gap-8 lg:gap-5 xl:gap-6 w-full items-start">
-                <ContactInfoCard contact={contact} effectiveEmail={effectiveEmail} onWrite={handleWrite} />
+                <ContactInfoCard
+                  contact={effectiveContact ?? contact}
+                  effectiveEmail={effectiveEmail}
+                  onWrite={handleWrite}
+                  onPrompt={setPromptField}
+                />
                 <CompanyInfoCard
-                  contact={contact}
+                  contact={effectiveContact ?? contact}
                   onDepartmentClick={onDepartmentClick}
                   onTitleClick={onTitleClick}
                   onOfficeClick={onOfficeClick}
                   onManagerClick={onManagerClick}
+                  onPrompt={setPromptField}
                 />
 
                 <div className="w-full min-w-0 lg:col-span-2">
@@ -238,18 +260,21 @@ export function ContactDetails({
               onCancel={() => setPendingAction(null)}
             />
 
-            <EmailPromptModal
-              isOpen={emailPromptOpen}
+            <ContactFieldPromptModal
+              isOpen={promptField !== null}
               fullName={displayName}
-              initialEmail={emailOverrides[contact.id]}
-              onCancel={() => setEmailPromptOpen(false)}
-              onSubmit={handleEmailSubmit}
+              field={promptField ?? 'email'}
+              initialValue={
+                promptField && contact ? readContactOverride(emailOverrides, contact.id, promptField) : undefined
+              }
+              onCancel={() => setPromptField(null)}
+              onSubmit={handleFieldSubmit}
             />
           </div>
         </motion.div>
       </AnimatePresence>
       <Suspense fallback={null}>
-        <VsimModal isOpen={isVsimOpen} onClose={() => setIsVsimOpen(false)} contact={contactWithEmail} />
+        <VsimModal isOpen={isVsimOpen} onClose={() => setIsVsimOpen(false)} contact={effectiveContact} />
       </Suspense>
     </>
   );
