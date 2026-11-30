@@ -264,9 +264,7 @@ export function ContactDetails({
               isOpen={promptField !== null}
               fullName={displayName}
               field={promptField ?? 'email'}
-              initialValue={
-                promptField && contact ? readContactOverride(emailOverrides, contact.id, promptField) : undefined
-              }
+              initialValue={promptField ? readContactOverride(emailOverrides, contact.id, promptField) : undefined}
               onCancel={() => setPromptField(null)}
               onSubmit={handleFieldSubmit}
             />

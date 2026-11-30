@@ -3,6 +3,13 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.33] - 2026-11-30
+
+### Fixed
+
+- Removed a redundant null check in the contact-field prompt that CodeQL flagged
+  as a useless conditional.
+
 ## [0.2.32] - 2026-11-30
 
 ### Added
@@ -528,7 +535,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.32...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.33...HEAD
+[0.2.33]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.32...v0.2.33
 [0.2.32]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.31...v0.2.32
 [0.2.31]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.30...v0.2.31
 [0.2.30]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.29...v0.2.30
