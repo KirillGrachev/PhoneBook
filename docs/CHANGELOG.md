@@ -3,6 +3,23 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.32] - 2026-11-30
+
+### Added
+
+- Empty contact fields now use the same local-fill flow as email: mobile,
+  internal/external IP phone, organization, department, job title, office and
+  manager open an input dialog and are saved as local overrides.
+- The generic field dialog validates emails/phone numbers and keeps the
+  existing email write flow; overrides are stored in the persisted config map
+  and survive restart/export.
+
+### Changed
+
+- Applied the grouped frontend dependency update (Vite 8.4, TanStack Query/
+  Virtual, React Router and related dev tooling) with added tests to keep
+  coverage above the existing floors.
+
 ## [0.2.31] - 2026-11-25
 
 ### Fixed
@@ -511,7 +528,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.31...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.32...HEAD
+[0.2.32]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.31...v0.2.32
 [0.2.31]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.30...v0.2.31
 [0.2.30]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.29...v0.2.30
 [0.2.29]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.28...v0.2.29
