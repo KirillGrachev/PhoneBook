@@ -14,6 +14,7 @@ import { ContactInfoCard } from '@/features/contacts/components/ContactInfoCard'
 import { ContactFieldPromptModal } from '@/features/contacts/components/ContactFieldPromptModal';
 import {
   applyContactOverrides,
+  CONTACT_FIELDS,
   contactOverrideKey,
   readContactOverride,
   type ContactField,
@@ -85,6 +86,7 @@ export function ContactDetails({
 
   const emailOverrides = useAppStore((state) => state.emailOverrides);
   const setEmailOverride = useAppStore((state) => state.setEmailOverride);
+  const clearEmailOverride = useAppStore((state) => state.clearEmailOverride);
 
   // Local overrides take priority over sparse AD attributes.
   const effectiveContact = useMemo<Contact | null>(
@@ -92,6 +94,19 @@ export function ContactDetails({
     [contact, emailOverrides],
   );
   const effectiveEmail = effectiveContact?.email;
+  const localFields = useMemo(
+    () =>
+      new Set(
+        CONTACT_FIELDS.filter((field) => contact && Boolean(readContactOverride(emailOverrides, contact.id, field))),
+      ),
+    [contact, emailOverrides],
+  );
+
+  const resetField = (field: ContactField) => {
+    if (contact) {
+      clearEmailOverride(contactOverrideKey(contact.id, field));
+    }
+  };
 
   const handleWrite = () => {
     if (effectiveEmail) {
@@ -189,6 +204,7 @@ export function ContactDetails({
               <IpPhoneSection
                 ipPhone={effectiveContact?.ipPhone}
                 fullIpPhone={effectiveContact?.fullIpPhone}
+                localFields={localFields}
                 onPrompt={setPromptField}
               />
 
@@ -196,11 +212,13 @@ export function ContactDetails({
                 <ContactInfoCard
                   contact={effectiveContact ?? contact}
                   effectiveEmail={effectiveEmail}
+                  localFields={localFields}
                   onWrite={handleWrite}
                   onPrompt={setPromptField}
                 />
                 <CompanyInfoCard
                   contact={effectiveContact ?? contact}
+                  localFields={localFields}
                   onDepartmentClick={onDepartmentClick}
                   onTitleClick={onTitleClick}
                   onOfficeClick={onOfficeClick}
@@ -265,7 +283,16 @@ export function ContactDetails({
               fullName={displayName}
               field={promptField ?? 'email'}
               initialValue={promptField ? readContactOverride(emailOverrides, contact.id, promptField) : undefined}
+              directoryValue={promptField ? contact[promptField] : undefined}
               onCancel={() => setPromptField(null)}
+              onReset={
+                promptField
+                  ? () => {
+                      resetField(promptField);
+                      setPromptField(null);
+                    }
+                  : undefined
+              }
               onSubmit={handleFieldSubmit}
             />
           </div>

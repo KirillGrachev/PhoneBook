@@ -7,12 +7,26 @@ import { cn } from '@/lib/utils';
 interface IpPhoneSectionProps {
   ipPhone?: string;
   fullIpPhone?: string;
+  localFields: Set<ContactField>;
   onPrompt?: (field: ContactField) => void;
 }
 
 /** An accent block with IP telephony numbers; empty slots can be filled locally. */
-export function IpPhoneSection({ ipPhone, fullIpPhone, onPrompt }: IpPhoneSectionProps) {
+export function IpPhoneSection({ ipPhone, fullIpPhone, localFields, onPrompt }: IpPhoneSectionProps) {
   const { t } = useTranslation();
+  const ipLocal = localFields.has('ipPhone');
+  const fullLocal = localFields.has('fullIpPhone');
+
+  const label = (text: string, local: boolean) => (
+    <span className="text-[14px] font-bold text-white/80 uppercase flex items-center gap-2">
+      {text}
+      {local && (
+        <span className="rounded-full bg-white/20 px-1.5 py-0.5 text-[10px] font-bold not-italic tracking-wide">
+          {t('localValue')}
+        </span>
+      )}
+    </span>
+  );
 
   const emptyValue = (field: 'ipPhone' | 'fullIpPhone', label: string, className?: string) => (
     <div
@@ -48,8 +62,14 @@ export function IpPhoneSection({ ipPhone, fullIpPhone, onPrompt }: IpPhoneSectio
       <div className="flex flex-col sm:flex-row relative z-10 w-full justify-stretch items-stretch text-center">
         {ipPhone ? (
           <div className="flex-1 flex flex-col gap-1.5 min-w-0 items-center justify-center pb-6 sm:pb-0 sm:px-4 md:px-6 lg:px-8">
-            <span className="text-[14px] font-bold text-white/80 uppercase">{t('ipPhone')}</span>
-            <div className="inline-flex items-center justify-center gap-2 max-w-full">
+            {label(t('ipPhone'), ipLocal)}
+            <div
+              className={cn(
+                'inline-flex items-center justify-center gap-2 max-w-full',
+                ipLocal && onPrompt && 'cursor-pointer rounded-[10px] hover:bg-white/10',
+              )}
+              onClick={ipLocal && onPrompt ? () => onPrompt('ipPhone') : undefined}
+            >
               <span
                 className="text-[30px] sm:text-[32px] md:text-[36px] lg:text-[42px] font-black leading-tight drop-shadow-sm break-words select-text"
                 title={ipPhone}
@@ -70,8 +90,14 @@ export function IpPhoneSection({ ipPhone, fullIpPhone, onPrompt }: IpPhoneSectio
               ipPhone && 'border-t sm:border-t-0 sm:border-l border-white/20',
             )}
           >
-            <span className="text-[14px] font-bold text-white/80 uppercase">{t('fullIpPhone')}</span>
-            <div className="inline-flex items-center justify-center gap-2 max-w-full">
+            {label(t('fullIpPhone'), fullLocal)}
+            <div
+              className={cn(
+                'inline-flex items-center justify-center gap-2 max-w-full',
+                fullLocal && onPrompt && 'cursor-pointer rounded-[10px] hover:bg-white/10',
+              )}
+              onClick={fullLocal && onPrompt ? () => onPrompt('fullIpPhone') : undefined}
+            >
               <span
                 className={cn(
                   'font-black leading-tight drop-shadow-sm break-words select-text',

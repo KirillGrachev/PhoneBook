@@ -8,6 +8,7 @@ import type { Contact } from '@/types';
 
 interface CompanyInfoCardProps {
   contact: Contact;
+  localFields: Set<ContactField>;
   onDepartmentClick?: (department: string, organization?: string) => void;
   onTitleClick?: (title: string, organization?: string) => void;
   onOfficeClick?: (office: string, organization?: string) => void;
@@ -18,6 +19,7 @@ interface CompanyInfoCardProps {
 /** Organization/department/title/office/manager card. */
 export function CompanyInfoCard({
   contact,
+  localFields,
   onDepartmentClick,
   onTitleClick,
   onOfficeClick,
@@ -25,6 +27,7 @@ export function CompanyInfoCard({
   onPrompt,
 }: CompanyInfoCardProps) {
   const { t, i18n } = useTranslation();
+  const isLocal = (field: ContactField) => localFields.has(field);
 
   return (
     <div className="w-full min-w-0">
@@ -34,7 +37,8 @@ export function CompanyInfoCard({
           icon={Building2}
           label={t('organization')}
           value={contact.organization}
-          onClick={!contact.organization ? () => onPrompt('organization') : undefined}
+          isLocal={isLocal('organization')}
+          onClick={!contact.organization || isLocal('organization') ? () => onPrompt('organization') : undefined}
           copyable
         />
         <div className="h-px bg-border" />
@@ -42,14 +46,15 @@ export function CompanyInfoCard({
           icon={Network}
           label={t('department')}
           value={contact.department}
+          isLocal={isLocal('department')}
           onClick={
-            contact.department && onDepartmentClick
-              ? () => onDepartmentClick?.(contact.department as string, contact.organization)
-              : !contact.department
-                ? () => onPrompt('department')
+            !contact.department || isLocal('department')
+              ? () => onPrompt('department')
+              : onDepartmentClick
+                ? () => onDepartmentClick(contact.department as string, contact.organization)
                 : undefined
           }
-          showArrow={Boolean(contact.department) && Boolean(onDepartmentClick)}
+          showArrow={Boolean(contact.department) && !isLocal('department') && Boolean(onDepartmentClick)}
           copyable
         />
         <div className="h-px bg-border" />
@@ -57,14 +62,15 @@ export function CompanyInfoCard({
           icon={Briefcase}
           label={t('jobTitle')}
           value={contact.jobTitle}
+          isLocal={isLocal('jobTitle')}
           onClick={
-            contact.jobTitle && onTitleClick
-              ? () => onTitleClick?.(contact.jobTitle as string, contact.organization)
-              : !contact.jobTitle
-                ? () => onPrompt('jobTitle')
+            !contact.jobTitle || isLocal('jobTitle')
+              ? () => onPrompt('jobTitle')
+              : onTitleClick
+                ? () => onTitleClick(contact.jobTitle as string, contact.organization)
                 : undefined
           }
-          showArrow={Boolean(contact.jobTitle) && Boolean(onTitleClick)}
+          showArrow={Boolean(contact.jobTitle) && !isLocal('jobTitle') && Boolean(onTitleClick)}
           copyable
         />
         <div className="h-px bg-border" />
@@ -72,14 +78,15 @@ export function CompanyInfoCard({
           icon={MapPin}
           label={t('office')}
           value={contact.office}
+          isLocal={isLocal('office')}
           onClick={
-            contact.office && onOfficeClick
-              ? () => onOfficeClick?.(contact.office as string, contact.organization)
-              : !contact.office
-                ? () => onPrompt('office')
+            !contact.office || isLocal('office')
+              ? () => onPrompt('office')
+              : onOfficeClick
+                ? () => onOfficeClick(contact.office as string, contact.organization)
                 : undefined
           }
-          showArrow={Boolean(contact.office) && Boolean(onOfficeClick)}
+          showArrow={Boolean(contact.office) && !isLocal('office') && Boolean(onOfficeClick)}
           copyable
         />
         <div className="h-px bg-border" />
@@ -87,14 +94,15 @@ export function CompanyInfoCard({
           icon={UserRound}
           label={t('manager')}
           value={contact.manager ? personNameForLanguage(contact.manager, i18n.language) : undefined}
+          isLocal={isLocal('manager')}
           onClick={
-            contact.manager && onManagerClick
-              ? () => onManagerClick?.(contact.manager as string, contact.managerId)
-              : !contact.manager
-                ? () => onPrompt('manager')
+            !contact.manager || isLocal('manager')
+              ? () => onPrompt('manager')
+              : onManagerClick
+                ? () => onManagerClick(contact.manager as string, contact.managerId)
                 : undefined
           }
-          showArrow={Boolean(contact.manager) && Boolean(onManagerClick)}
+          showArrow={Boolean(contact.manager) && !isLocal('manager') && Boolean(onManagerClick)}
           copyable
         />
       </div>

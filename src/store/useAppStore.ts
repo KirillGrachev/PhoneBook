@@ -42,6 +42,7 @@ interface SettingsSlice {
   setHideEmptyContacts: (value: boolean) => void;
   emailOverrides: Record<string, string>;
   setEmailOverride: (contactId: string, email: string) => void;
+  clearEmailOverride: (key: string) => void;
   ldapConfigs: LdapOrgConfigDto[];
   setLdapConfigs: (configs: LdapOrgConfigDto[]) => void;
   /** Named organization groups (combined filters). */
@@ -122,6 +123,12 @@ const createSettingsSlice: StateCreator<AppStore, [['zustand/persist', unknown]]
   emailOverrides: {},
   setEmailOverride: (contactId, email) =>
     set((state) => ({ emailOverrides: { ...state.emailOverrides, [contactId]: email } })),
+  clearEmailOverride: (key) =>
+    set((state) => {
+      const next = { ...state.emailOverrides };
+      delete next[key];
+      return { emailOverrides: next };
+    }),
   ldapConfigs: [],
   setLdapConfigs: (ldapConfigs) => set({ ldapConfigs }),
   orgGroups: [],

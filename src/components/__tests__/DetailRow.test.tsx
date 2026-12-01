@@ -1,4 +1,4 @@
-﻿import { render, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -19,5 +19,10 @@ describe('DetailRow', () => {
     render(<DetailRow icon={Phone} label="Mobile" />);
     expect(screen.getByText('empty')).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  it('marks a locally filled value', () => {
+    render(<DetailRow icon={Phone} label="Mobile" value="+7 900 000-00-00" isLocal />);
+    expect(screen.getByText('localValue')).toBeTruthy();
   });
 });

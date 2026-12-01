@@ -1,4 +1,4 @@
-﻿import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -33,5 +33,23 @@ describe('ContactFieldPromptModal', () => {
     await userEvent.type(input, 'ivanov@kmaruda.ru');
     await userEvent.click(screen.getByRole('button', { name: 'emailPrompt.submit' }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('ivanov@kmaruda.ru', true));
+  });
+
+  it('offers to restore the directory value for a local override', async () => {
+    const onReset = vi.fn();
+    render(
+      <ContactFieldPromptModal
+        isOpen
+        fullName="Ivanov Ivan"
+        field="department"
+        initialValue="Local department"
+        directoryValue="AD department"
+        onCancel={vi.fn()}
+        onReset={onReset}
+        onSubmit={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByText(/contactFieldPrompt.useDirectory/));
+    expect(onReset).toHaveBeenCalledTimes(1);
   });
 });

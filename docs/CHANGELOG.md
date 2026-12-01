@@ -3,6 +3,16 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.34] - 2026-12-01
+
+### Fixed
+
+- Locally filled contact fields are now editable: clicking a row marked **Local**
+  reopens the prompt with the saved value.
+- The prompt can restore the current Active Directory value or clear the local
+  value; if AD later gains an attribute, the local value remains until explicitly
+  reset and the badge makes the override visible.
+
 ## [0.2.33] - 2026-11-30
 
 ### Fixed
@@ -535,7 +545,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.33...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.34...HEAD
+[0.2.34]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.33...v0.2.34
 [0.2.33]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.32...v0.2.33
 [0.2.32]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.31...v0.2.32
 [0.2.31]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.30...v0.2.31
