@@ -3,6 +3,14 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.35] - 2026-12-01
+
+### Security
+
+- Forced patched dev transitive versions via npm overrides: `cross-spawn`
+  7.1.2 (CVE-2026-137199) and `minimatch` 11.0.10 (CVE-2026-140006/140007/140008).
+- Removed the stale `RUSTSEC-2025-0098` ignore from the OSV configuration.
+
 ## [0.2.34] - 2026-12-01
 
 ### Fixed
@@ -545,7 +553,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.34...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.35...HEAD
+[0.2.35]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.34...v0.2.35
 [0.2.34]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.33...v0.2.34
 [0.2.33]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.32...v0.2.33
 [0.2.32]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.31...v0.2.32
