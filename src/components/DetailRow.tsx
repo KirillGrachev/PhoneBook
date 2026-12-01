@@ -14,6 +14,8 @@ interface DetailRowProps {
   onClick?: () => void;
   showArrow?: boolean;
   copyable?: boolean;
+  /** The value was filled locally instead of coming from AD. */
+  isLocal?: boolean;
 }
 
 /** A contact card row: icon, label, value, copy, arrow. */
@@ -25,6 +27,7 @@ export function DetailRow({
   onClick,
   showArrow = false,
   copyable = false,
+  isLocal = false,
 }: DetailRowProps) {
   const { t } = useTranslation();
   const handleClick = onClick
@@ -58,7 +61,14 @@ export function DetailRow({
         <Icon className="w-[36px] h-[36px]" aria-hidden />
       </div>
       <div className="flex-1 overflow-hidden">
-        <div className="text-[12px] font-semibold text-muted-foreground mb-0.5 transition-colors">{label}</div>
+        <div className="text-[12px] font-semibold text-muted-foreground mb-0.5 transition-colors flex items-center gap-2">
+          {label}
+          {isLocal && (
+            <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-primary">
+              {t('localValue')}
+            </span>
+          )}
+        </div>
         <div
           title={value}
           className={cn(

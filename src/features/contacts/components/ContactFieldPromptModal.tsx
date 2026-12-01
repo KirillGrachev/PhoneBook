@@ -14,7 +14,10 @@ interface ContactFieldPromptModalProps {
   field: ContactField;
   /** An already saved override (if any) — the initial value. */
   initialValue?: string;
+  /** The value currently supplied by Active Directory, if any. */
+  directoryValue?: string;
   onCancel: () => void;
+  onReset?: () => void;
   onSubmit: (value: string, remember: boolean) => void;
 }
 
@@ -31,7 +34,9 @@ export function ContactFieldPromptModal({
   fullName,
   field,
   initialValue,
+  directoryValue,
   onCancel,
+  onReset,
   onSubmit,
 }: ContactFieldPromptModalProps) {
   const { t } = useTranslation();
@@ -166,6 +171,18 @@ export function ContactFieldPromptModal({
                   <span className="text-[14px] font-semibold text-foreground">{t('emailPrompt.remember')}</span>
                   <Switch checked={remember} onChange={setRemember} ariaLabel={t('emailPrompt.remember')} />
                 </label>
+              )}
+
+              {initialValue && onReset && (
+                <button
+                  type="button"
+                  onClick={onReset}
+                  className="self-start text-[13px] font-semibold text-primary hover:underline cursor-pointer"
+                >
+                  {directoryValue
+                    ? t('contactFieldPrompt.useDirectory', { value: directoryValue })
+                    : t('contactFieldPrompt.clearLocal')}
+                </button>
               )}
 
               <div className="flex justify-end gap-3 pt-1">
