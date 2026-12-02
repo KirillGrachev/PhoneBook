@@ -19,11 +19,6 @@ ignoreUntil = 2026-12-31
 reason = "proc-macro-error is an unmaintained GTK/Linux transitive; Windows-first app."
 
 [[IgnoredVulns]]
-id = "RUSTSEC-2025-0098"
-ignoreUntil = 2026-12-31
-reason = "unic-ucd-version is an unmaintained GTK/Linux transitive; Windows-first app."
-
-[[IgnoredVulns]]
 id = "RUSTSEC-2026-0371"
 ignoreUntil = 2026-12-31
 reason = "zbus_names is an unmaintained GTK/Linux transitive; Windows-first app."
