@@ -1,6 +1,7 @@
 pub mod base64;
 pub mod config;
 pub mod db;
+pub mod encrypted_log;
 pub mod external;
 pub mod ldap;
 pub mod policy;

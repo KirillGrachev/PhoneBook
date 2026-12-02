@@ -1,7 +1,7 @@
-//! Configuration store: atomic `config.json` writes and keyring secrets.
+//! Configuration store: encrypted atomic `config.json` writes and keyring secrets.
 //!
-//! * `config.json` is written atomically (temp file + rename) - corruption
-//!   impossible even on power loss.
+//! * `config.json` is AES-256-GCM encrypted (`KMPBCFG1`) and written atomically
+//!   (temp file + rename) - no readable settings and no corruption on power loss.
 //! * LDAP bind account passwords **never** end up in `config.json`,
 //!   nor into the frontend.
 //! * When an organization is deleted, its secret is guaranteed to be removed from the keyring.
@@ -15,6 +15,7 @@ use tracing::{info, warn};
 
 use crate::error::AppError;
 
+use super::crypto;
 use super::model::{AppConfig, SaveConfigRequest};
 use super::validate::{
     normalize_language, normalize_theme, resolve_enterprise_group_id, validate_org_groups,
@@ -39,7 +40,8 @@ impl ConfigStore {
     /// the contact cache survives the config problem).
     pub fn load(dir: &Path) -> Result<AppConfig, AppError> {
         let path = Self::config_path(dir);
-        let mut config = Self::load_from_disk(&path);
+        let plaintext_on_disk = Self::is_plaintext(&path)?;
+        let mut config = Self::load_from_disk(&path)?;
         // Migrate the legacy single path into the list on first load.
         if config.external_phonebook_paths.is_empty() {
             if let Some(path) = config.external_phonebook_path.take() {
@@ -52,6 +54,13 @@ impl ConfigStore {
         config.managed = false;
         config.managed_profile = None;
         config.managed_revision = None;
+        Self::attach_password_flags(&mut config);
+        if plaintext_on_disk {
+            // One-time migration writes the local config, not the managed
+            // overlay: the embedded profile must never leak into config.json.
+            Self::write_atomic(&path, &config)?;
+            info!("config.json migrated to encrypted storage");
+        }
         if let Some(profile) = super::embedded::profile() {
             apply_managed(&mut config, profile);
         }
@@ -59,17 +68,35 @@ impl ConfigStore {
         Ok(config)
     }
 
-    pub(super) fn load_from_disk(path: &Path) -> AppConfig {
-        let Ok(content) = fs::read_to_string(path) else {
-            return AppConfig::default();
+    fn is_plaintext(path: &Path) -> Result<bool, AppError> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(!bytes.is_empty() && !crypto::is_encrypted(&bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn load_from_disk(path: &Path) -> Result<AppConfig, AppError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AppConfig::default());
+            }
+            Err(error) => return Err(error.into()),
         };
-        match serde_json::from_str::<AppConfig>(&content) {
-            Ok(config) => config,
+        let plain = if crypto::is_encrypted(&bytes) {
+            let key = crypto::config_key(path)?;
+            crypto::decrypt(&bytes, &key)?
+        } else {
+            bytes
+        };
+        match serde_json::from_slice::<AppConfig>(&plain) {
+            Ok(config) => Ok(config),
             Err(e) => {
                 warn!(error = %e, "config.json повреждён, делаю резервную копию и использую значения по умолчанию");
                 let backup = path.with_extension("json.corrupt");
                 let _ = fs::rename(path, &backup);
-                AppConfig::default()
+                Ok(AppConfig::default())
             }
         }
     }
@@ -84,7 +111,7 @@ impl ConfigStore {
     /// Returns the saved configuration (with up-to-date `hasPassword`).
     pub fn save(dir: &Path, request: SaveConfigRequest) -> Result<AppConfig, AppError> {
         let path = Self::config_path(dir);
-        let previous = Self::load_from_disk(&path);
+        let previous = Self::load_from_disk(&path)?;
 
         let ldap_configs = validate_orgs(request.ldap_configs)?;
         let org_groups = validate_org_groups(request.org_groups)?;
@@ -159,11 +186,13 @@ impl ConfigStore {
         disk.managed = false;
         disk.managed_profile = None;
         disk.managed_revision = None;
-        let json = serde_json::to_string_pretty(&disk)
+        let json = serde_json::to_vec_pretty(&disk)
             .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))?;
+        let key = crypto::config_key(path)?;
+        let encrypted = crypto::encrypt(&json, &key)?;
         let tmp = path.with_extension("json.tmp");
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(json.as_bytes())?;
+        file.write_all(&encrypted)?;
         // Sync the contents before rename: otherwise a power failure
         // could yield an empty/partial config.json.
         file.sync_all()?;
