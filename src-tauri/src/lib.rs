@@ -38,6 +38,9 @@ pub fn run() {
         uninstaller::run();
     }
 
+    // Remove the previous WebView profile before Tauri creates and locks it.
+    clear_webview_profile_from_env();
+
     // Without the WebView2 Runtime there is nothing to create a window with: the process would live only in the tray.
     // We check the runtime before Tauri initialization and talk to the user
     // native dialog; disable the check with KMPB_SKIP_WEBVIEW_CHECK=1.
@@ -49,23 +52,12 @@ pub fn run() {
         std::process::exit(1);
     }
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Must be registered first (a plugin requirement on Windows).
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             info!("запуск второго экземпляра — активирую существующее окно");
             show_main_window(app);
         }))
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                // Visibility is intentionally not restored: the window is shown by
-                // the frontend after hydration (and the safety timer below).
-                .with_state_flags(
-                    tauri_plugin_window_state::StateFlags::SIZE
-                        | tauri_plugin_window_state::StateFlags::POSITION
-                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
-                )
-                .build(),
-        )
         // Native file dialogs: selecting a phone book XML from settings.
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -84,6 +76,8 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            remove_legacy_plaintext_state(app.handle());
+            clear_webview_profile(app.handle());
             init_tracing(app.handle());
             info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -146,16 +140,53 @@ pub fn run() {
             commands::system::dev_log,
             commands::system::frontend_log,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .unwrap_or_else(|error| {
             tracing::error!(%error, "не удалось запустить Tauri-приложение");
             std::process::exit(1);
         });
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            clear_webview_profile(handle);
+        }
+    });
+}
+
+/// Pre-Tauri cleanup: the WebView2 profile is locked as soon as the window
+/// exists, so it must be removed from the known product folder before the
+/// builder creates the webview.
+fn clear_webview_profile_from_env() {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(local).join("KMAruda PhoneBook");
+    for name in ["EBWebView", "webview"] {
+        let _ = std::fs::remove_dir_all(dir.join(name));
+    }
+}
+
+/// Best-effort exit cleanup (the regular startup path removes the profile
+/// before the next launch even if Windows still holds a lock here).
+fn clear_webview_profile(app: &AppHandle) {
+    if let Ok(dir) = app.path().local_data_dir() {
+        for name in ["EBWebView", "webview"] {
+            let _ = std::fs::remove_dir_all(dir.join(name));
+        }
+    }
 }
 
 /// The file logger's WorkerGuard must live for the whole process: on its drop
 /// a non-blocking writer may lose the queue tail.
 static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
+
+/// Older builds let the window-state plugin keep size/position in a readable
+/// `.window-state.json`. The plugin is gone; remove the leftover file so the
+/// application folder contains only encrypted state.
+fn remove_legacy_plaintext_state(app: &AppHandle) {
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = std::fs::remove_file(dir.join(".window-state.json"));
+    }
+}
 
 fn init_tracing(app: &AppHandle) {
     let default_filter = if cfg!(debug_assertions) {
@@ -172,20 +203,43 @@ fn init_tracing(app: &AppHandle) {
         .or_else(|_| app.path().app_data_dir())
         .unwrap_or_else(|_| std::env::temp_dir());
     let _ = std::fs::create_dir_all(&log_dir);
-    let file_appender = tracing_appender::rolling::daily(&log_dir, "phonebook.log");
-    let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
-    let _ = LOG_GUARD.set(guard);
-
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)))
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(file_writer),
-        )
-        .init();
-    info!(path = %log_dir.display(), "файловый лог инициализирован");
+    let key_path = app
+        .path()
+        .app_data_dir()
+        .map(|dir| dir.join("config.json"))
+        .unwrap_or_else(|_| log_dir.join("config.json"));
+    let writer = services::encrypted_log::EncryptedLogWriter::new(&log_dir, &key_path);
+    match writer {
+        Ok(writer) => {
+            let (file_writer, guard) = tracing_appender::non_blocking(writer);
+            let _ = LOG_GUARD.set(guard);
+            tracing_subscriber::registry()
+                .with(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new(default_filter)),
+                )
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(file_writer),
+                )
+                .init();
+        }
+        Err(error) => {
+            // Do not silently fall back to a readable log: in release there is
+            // no console, so diagnostics are lost until the key store works.
+            eprintln!("encrypted file log unavailable: {error}");
+            tracing_subscriber::registry()
+                .with(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new(default_filter)),
+                )
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                .init();
+        }
+    }
+    info!(path = %log_dir.display(), "encrypted file log initialized");
 }
 
 fn init_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {

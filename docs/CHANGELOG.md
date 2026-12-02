@@ -3,6 +3,26 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.36] - 2026-12-02
+
+### Security
+
+- **Encrypted configuration and logs at rest.** `config.json` now uses the
+  `KMPBCFG1` AES-256-GCM container and the application log uses `KMPBLOG1`;
+  both use the protected application key from the OS secret store. Legacy
+  readable configs are migrated on first load, and old daily log files are
+  removed instead of being left in plaintext.
+- Removed the window-state plugin, which wrote `.window-state.json` in clear;
+  the leftover file is deleted on startup.
+- The SQLite cache remains encrypted as before. No plaintext configuration,
+  log or window state is written by the application.
+
+### Internal
+
+- Added config crypto and encrypted-log unit tests; encrypted config tests cover
+  migration and absence of organization names in the file.
+- Release 0.2.36.
+
 ## [0.2.35] - 2026-12-01
 
 ### Security
@@ -553,7 +573,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.35...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.36...HEAD
+[0.2.36]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.35...v0.2.36
 [0.2.35]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.34...v0.2.35
 [0.2.34]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.33...v0.2.34
 [0.2.33]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.32...v0.2.33

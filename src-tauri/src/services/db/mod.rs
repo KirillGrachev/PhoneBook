@@ -61,7 +61,7 @@ use tracing::warn;
 use crate::error::AppError;
 
 mod dedup;
-mod encryption;
+pub(crate) mod encryption;
 mod lookups;
 mod model;
 mod read;

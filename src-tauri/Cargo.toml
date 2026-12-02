@@ -1,6 +1,6 @@
 [package]
 name = "kmaruda-phonebook"
-version = "0.2.35"
+version = "0.2.36"
 description = "Корпоративный телефонный справочник КМАруда (Active Directory)"
 authors = ["Kirill Grachev"]
 repository = "https://github.com/KirillGrachev/PhoneBook"
@@ -22,7 +22,6 @@ serde_json = "1"
 
 [dependencies]
 tauri = { version = "2.12.4", features = ["tray-icon"] }
-tauri-plugin-window-state = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 

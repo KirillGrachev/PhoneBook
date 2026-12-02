@@ -1,13 +1,14 @@
 //! Application configuration and secret store.
 //!
 //! Principles:
-//! * `config.json` is written atomically (temp file + rename) - corruption
-//!   impossible even on power loss.
+//! * `config.json` is an AES-256-GCM container (`KMPBCFG1`) written atomically
+//!   (temp file + rename), so no readable settings ever reach disk.
 //! * LDAP bind account passwords **never** end up in `config.json`,
 //!   nor into the frontend. They are stored in the system secret store
 //!   (Windows Credential Manager / macOS Keychain / Secret Service),
 //!   while the configuration carries only the `hasPassword` flag.
 //! * When an organization is deleted, its secret is guaranteed to be removed from the keyring.
+pub(crate) mod crypto;
 mod embedded;
 mod model;
 pub(crate) mod share;
@@ -42,13 +43,43 @@ mod tests {
     }
 
     #[test]
+    fn config_is_encrypted_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "kma-cfg-encrypted-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{ "theme": "dark", "ldapConfigs": [{ "organization": "Secret Org", "ldapUrl": "ldap://dc.internal", "baseDn": "DC=internal", "useIntegratedAuth": true }] }"#,
+        )
+        .expect("legacy config");
+
+        let loaded = ConfigStore::load(&dir).expect("migrating load");
+        assert_eq!(loaded.theme, "dark");
+        let raw = fs::read(&path).expect("encrypted config");
+        assert!(super::crypto::is_encrypted(&raw));
+        assert!(!String::from_utf8_lossy(&raw).contains("Secret Org"));
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let again = ConfigStore::load_from_disk(&path).expect("encrypted reload");
+        assert_eq!(again.ldap_configs[0].organization, "Secret Org");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn corrupt_json_falls_back_to_defaults() {
         let dir = std::env::temp_dir().join(format!("kma-cfg-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("config.json");
         fs::write(&path, "{ not json !!").expect("write");
 
-        let config = ConfigStore::load_from_disk(&path);
+        let config = ConfigStore::load_from_disk(&path).expect("load corrupt config");
         assert_eq!(config.theme, "system");
         assert!(path.with_extension("json.corrupt").exists(), "бэкап создан");
 
@@ -190,7 +221,8 @@ mod tests {
         assert_eq!(saved.ldap_configs[0].organization, "Test KMAruda");
         assert_eq!(saved.theme, "dark", "user theme is local");
 
-        let disk = ConfigStore::load_from_disk(&ConfigStore::config_path(&dir));
+        let disk =
+            ConfigStore::load_from_disk(&ConfigStore::config_path(&dir)).expect("load disk config");
         assert!(!disk.managed, "managed flag is runtime-only");
         assert_eq!(disk.ldap_configs[0].organization, "Test KMAruda");
         let _ = fs::remove_dir_all(&dir);

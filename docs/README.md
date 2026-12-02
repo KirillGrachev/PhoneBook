@@ -24,7 +24,8 @@
 </p>
 
 The application is a **Windows-first desktop app** built with Tauri 2: a
-React/TypeScript interface, a Rust backend and an encrypted local SQLite cache.
+React/TypeScript interface, a Rust backend and AES-256-GCM encrypted local
+cache, configuration and logs.
 A browser demo mode with mock data is available for UI work.
 
 ## Features
@@ -44,8 +45,10 @@ A browser demo mode with mock data is available for UI work.
   global mode and organization groups;
 - **Find and remove** duplicate cleanup with a preview of duplicate groups and
   extra accounts, without modifying Active Directory;
-- AES-256-GCM encryption for the local cache; AD passwords stay in the OS
-  keyring;
+- AES-256-GCM encryption at rest for the SQLite cache, `config.json` and the
+  application log; AD passwords and encryption keys stay in the OS keyring;
+  the WebView profile is removed at startup and on exit, and the legacy
+  window-state file is deleted;
 - English and Russian interface, including English name transliteration in QR
   vCards, light/dark/system themes and animation settings;
 - Montserrat typography and a currentColor icon set.

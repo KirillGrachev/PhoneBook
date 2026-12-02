@@ -75,12 +75,17 @@ General bugs without a security impact belong in the normal issue tracker.
   `tel`, `callto` and `trueconf`, rejects control characters, whitespace and
   quotes, caps the length at 2048 bytes and launches the OS handler directly —
   never through a command shell.
-- **Cache at rest.** The working database lives in memory; the disk holds only
+- **Data at rest.** The working database lives in memory; the disk holds only
   the `KMPBENC1` container (magic + 12-byte nonce + AES-256-GCM ciphertext of
-  the serialized SQLite image). The 32-byte key comes from the CSPRNG and is
+  the serialized SQLite image). `config.json` uses `KMPBCFG1`, and the log uses
+  `KMPBLOG1`; legacy readable files are migrated or removed on startup. The
+  32-byte key comes from the CSPRNG and is
   stored in the OS secret store (Windows Credential Manager, macOS Keychain,
   Linux keyutils). Writes go through a temp file plus rename, and a file that is
   foreign, truncated or undecryptable is zero-overwritten and recreated.
+  The WebView2 browser profile (cache/history/local storage) is not used for
+  directory data and is removed at startup and on a normal exit; the legacy
+  `.window-state.json` and daily plaintext logs are deleted.
 - **Secrets.** LDAP bind passwords live only in the OS secret store. They never
   reach `config.json`, the Zustand store, logs or IPC responses; the exported
   configuration resets `hasPassword`.
@@ -116,8 +121,10 @@ General bugs without a security impact belong in the normal issue tracker.
 
 ## At-rest data limits
 
-The OS secret store protects the cache key against other accounts, other
-machines and offline disk images. It does not protect against code already
+The OS secret store protects the application key (cache, configuration and
+logs) against other accounts, other machines and offline disk images. Legacy
+readable `config.json`, daily log files and the window-state file are migrated
+or removed on startup; they are never rewritten in plaintext. It does not protect against code already
 running as the same logged-in Windows user, because that user is allowed to read
 their own credentials. The app does not claim protection against a compromised
 user session.
