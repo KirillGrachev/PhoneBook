@@ -76,6 +76,8 @@
   "managerNotFound": "Manager not found in the directory",
   "tryAnotherSearch": "Try changing your search query",
   "loading": "Loading...",
+  "splashTitleFirst": "Phone",
+  "splashTitleSecond": "Directory",
   "retry": "Retry",
   "kmarudaTab": "KMAruda",
   "limitReached": "Showing first {{shown}} of {{total}} — refine your query",

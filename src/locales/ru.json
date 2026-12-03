@@ -76,6 +76,8 @@
   "managerNotFound": "Руководитель не найден в справочнике",
   "tryAnotherSearch": "Попробуйте изменить поисковый запрос",
   "loading": "Загрузка...",
+  "splashTitleFirst": "Телефонный",
+  "splashTitleSecond": "Справочник",
   "retry": "Повторить",
   "kmarudaTab": "КМАруда",
   "limitReached": "Показаны первые {{shown}} из {{total}} — уточните запрос",

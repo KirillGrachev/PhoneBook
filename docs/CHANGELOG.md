@@ -3,6 +3,20 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.37] - 2026-12-03
+
+### Fixed
+
+- The startup splash screen now uses the saved interface language and is
+  translated (title, loading label, accessibility label).
+- The selected language is loaded from the encrypted configuration **before**
+  React renders, so a saved Russian interface no longer starts with English.
+- Language selection now survives restart again: the temporary
+  `localStorage` marker was removed. The WebView profile cleanup introduced in
+  0.2.36 deleted that marker, and the loader then forced `ru` back to `en` even
+  though `config.json` contained the user's choice.
+- Theme behavior is unchanged; it never depended on the deleted marker.
+
 ## [0.2.36] - 2026-12-02
 
 ### Security
@@ -573,7 +587,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.36...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.37...HEAD
+[0.2.37]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.36...v0.2.37
 [0.2.36]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.35...v0.2.36
 [0.2.35]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.34...v0.2.35
 [0.2.34]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.33...v0.2.34
