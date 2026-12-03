@@ -7,8 +7,7 @@ import App from '@/App';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ApiError } from '@/api/backend';
 import i18n from '@/lib/i18n';
-import { flushConfigSave } from '@/store/configStorage';
-import { useAppStore } from '@/store/useAppStore';
+import { flushConfigSave, preloadLanguage } from '@/store/configStorage';
 
 import '@/index.css';
 
@@ -18,9 +17,6 @@ import '@/index.css';
 window.addEventListener('beforeunload', () => {
   void flushConfigSave();
 });
-
-// Language from the saved configuration - even before the first render.
-void i18n.changeLanguage(useAppStore.getState().language);
 
 // Axe-core: accessibility audit only in dev.
 if (import.meta.env.DEV) {
@@ -43,19 +39,30 @@ const queryClient = new QueryClient({
   },
 });
 
-const rootElement = document.getElementById('root');
-if (!rootElement) {
-  throw new Error('Root element #root not found');
+async function bootstrap(): Promise<void> {
+  // The window is hidden until React renders, so load the saved language
+  // before the splash screen to avoid showing the default language first.
+  const savedLanguage = await preloadLanguage();
+  if (savedLanguage) {
+    await i18n.changeLanguage(savedLanguage);
+  }
+
+  const rootElement = document.getElementById('root');
+  if (!rootElement) {
+    throw new Error('Root element #root not found');
+  }
+
+  createRoot(rootElement).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <QueryClientProvider client={queryClient}>
+          <HashRouter>
+            <App />
+          </HashRouter>
+        </QueryClientProvider>
+      </ErrorBoundary>
+    </StrictMode>,
+  );
 }
 
-createRoot(rootElement).render(
-  <StrictMode>
-    <ErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <HashRouter>
-          <App />
-        </HashRouter>
-      </QueryClientProvider>
-    </ErrorBoundary>
-  </StrictMode>,
-);
+void bootstrap();

@@ -49,6 +49,32 @@ interface PersistedState {
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingValue: string | null = null;
+/**
+ * The config is read once for the initial language and then reused by the
+ * zustand hydration: without this cache the encrypted config is decrypted
+ * twice on every launch.
+ */
+let configPromise: Promise<AppConfigDto> | null = null;
+
+function loadConfig(): Promise<AppConfigDto> {
+  if (!configPromise) {
+    configPromise = configApi.load().catch((error) => {
+      configPromise = null;
+      throw error;
+    });
+  }
+  return configPromise;
+}
+
+/** The saved UI language, used before React renders the splash screen. */
+export async function preloadLanguage(): Promise<string | null> {
+  try {
+    const config = await loadConfig();
+    return config.language || null;
+  } catch {
+    return null;
+  }
+}
 
 function toLdapOrgInput(config: AppConfigDto['ldapConfigs'][number]): LdapOrgInput {
   return {
@@ -141,21 +167,11 @@ function scheduleSave(value: string): void {
 export const configStorage: StateStorage = {
   getItem: async (): Promise<string | null> => {
     try {
-      const config = await configApi.load();
-      let language = config.language;
-      try {
-        // Existing installs with the old RU default are migrated to English
-        // once; an explicit language choice is never overridden.
-        if (language === 'ru' && !localStorage.getItem('phonebook-language-user')) {
-          language = 'en';
-        }
-      } catch {
-        // localStorage may be unavailable; keep the backend value.
-      }
+      const config = await loadConfig();
       return JSON.stringify({
         state: {
           theme: config.theme,
-          language,
+          language: config.language,
           globalMode: config.globalMode,
           managed: config.managed,
           managedProfile: config.managedProfile,

@@ -93,14 +93,7 @@ const createSettingsSlice: StateCreator<AppStore, [['zustand/persist', unknown]]
   theme: 'system',
   setTheme: (theme) => set({ theme }),
   language: 'en',
-  setLanguage: (language) => {
-    try {
-      localStorage.setItem('phonebook-language-user', '1');
-    } catch {
-      // localStorage may be unavailable in a restricted WebView.
-    }
-    set({ language });
-  },
+  setLanguage: (language) => set({ language }),
   globalMode: false,
   setGlobalMode: (globalMode) => set({ globalMode }),
   managed: false,

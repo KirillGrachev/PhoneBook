@@ -22,7 +22,7 @@ vi.mock('@/api/directory', () => ({
   },
 }));
 
-import { configStorage } from '@/store/configStorage';
+import { configStorage, preloadLanguage } from '@/store/configStorage';
 
 describe('configStorage: гидрация', () => {
   it('возвращает группы организаций и отметку вкладки предприятия', async () => {
@@ -33,5 +33,12 @@ describe('configStorage: гидрация', () => {
     // every restart, despite being stored in config.json.
     expect(parsed.state.orgGroups).toEqual(GROUPS);
     expect(parsed.state.enterpriseGroupId).toBe('g1');
+    // Regression: the WebView profile cleanup removes localStorage; the saved
+    // language must come from config.json, not from a deleted marker.
+    expect(parsed.state.language).toBe('ru');
+  });
+
+  it('preloads the saved language before the first render', async () => {
+    await expect(preloadLanguage()).resolves.toBe('ru');
   });
 });
