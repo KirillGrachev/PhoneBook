@@ -1,7 +1,7 @@
 {
   "name": "kmaruda-phonebook",
   "private": true,
-  "version": "0.2.37",
+  "version": "0.2.38",
   "type": "module",
   "description": "Корпоративный телефонный справочник КМАруда (Active Directory)",
   "author": "Kirill Grachev (https://github.com/KirillGrachev)",
