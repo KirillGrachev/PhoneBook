@@ -33,7 +33,7 @@ use tracing::{debug, info};
 
 use crate::error::AppError;
 
-use connect::{bind, connect};
+use connect::connect_and_bind;
 use errors::{classify_error, classify_search_result};
 use model::{PAGE_SIZE, USER_ATTRIBUTES};
 use parse::{attr_ci, map_entry, non_empty};
@@ -57,8 +57,7 @@ where
         ));
     }
 
-    let mut session = connect(&credentials).await?;
-    bind(&mut session.ldap, &credentials, &session.url).await?;
+    let (mut session, _) = connect_and_bind(&credentials).await?;
 
     let attributes: Vec<&str> = USER_ATTRIBUTES.to_vec();
 
@@ -120,8 +119,7 @@ where
 pub async fn test_connection(
     credentials: DirectoryCredentials<'_>,
 ) -> Result<ConnectionTest, AppError> {
-    let mut session = connect(&credentials).await?;
-    let bind_ms = bind(&mut session.ldap, &credentials, &session.url).await?;
+    let (mut session, bind_ms) = connect_and_bind(&credentials).await?;
 
     // rootDSE: the server name and the domain root (a hint for Base DN).
     let SearchResult(root_entries, root_result) = session

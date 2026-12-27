@@ -29,9 +29,39 @@ impl Drop for LdapSession {
     }
 }
 
-pub(super) async fn connect(
+/// Tries each candidate URL in order and returns the first successful
+/// result, propagating the last error when every candidate fails.
+///
+/// Extracted from the connection loop so the failover policy itself is unit
+/// testable without a live LDAP server.
+pub(super) async fn first_success<T, O, F, Fut>(items: &[T], mut attempt: F) -> Result<O, AppError>
+where
+    F: FnMut(&T) -> Fut,
+    Fut: std::future::Future<Output = Result<O, AppError>>,
+{
+    let mut last_error = None;
+    for item in items {
+        match attempt(item).await {
+            Ok(value) => return Ok(value),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        AppError::LdapUnreachable("ни один контроллер домена не ответил".into())
+    }))
+}
+
+/// Connects to the first reachable controller of the failover list and binds.
+///
+/// Previously only TCP connect iterated the list while bind ran once, so a
+/// reachable-but-refusing controller (replication lag, bad SPN, transient
+/// auth) failed the whole sync. Here both steps are retried per candidate:
+/// a bind failure on one controller falls through to the next, and the last
+/// classified error is reported when all candidates fail.
+pub(super) async fn connect_and_bind(
     credentials: &DirectoryCredentials<'_>,
-) -> Result<LdapSession, AppError> {
+) -> Result<(LdapSession, u64), AppError> {
     let urls = url_candidates(credentials.ldap_url);
     if urls.is_empty() {
         return Err(AppError::Validation(
@@ -40,49 +70,67 @@ pub(super) async fn connect(
     }
     validate_transport_security(credentials)?;
 
-    let mut last_error = None;
-    for url in urls {
-        let start_tls = credentials.use_start_tls && url.starts_with("ldap://");
-        let mut settings = LdapConnSettings::new().set_conn_timeout(credentials.connect_timeout());
-        if start_tls {
-            settings = settings.set_starttls(true);
-        }
-        if credentials.allow_invalid_tls {
-            settings = settings.set_no_tls_verify(true);
-        }
-
-        match LdapConnAsync::with_settings(settings, url).await {
-            Ok((conn, ldap)) => {
-                // The connection driver must live for the whole time we work with LDAP.
-                // Unlike `ldap3::drive!`, we keep the handle to terminate
-                // the task together with the session, rather than leaving the socket until the
-                // domain controller times out.
-                let driver = tokio::spawn(async move {
-                    if let Err(error) = conn.drive().await {
-                        // A normal connection close after unbind also arrives
-                        // here; this is not a sync error, hence debug.
-                        debug!(error = %error, "LDAP: драйвер соединения завершён");
-                    }
-                });
-                if start_tls {
-                    info!("StartTLS выполнен для {url}");
+    first_success(&urls, |url| {
+        // Deref before the block: the async block must not capture the
+        // per-call argument reference, or the future type would embed a
+        // varying lifetime and fail the single-Fut bound.
+        let url = *url;
+        async move {
+            let mut session = connect_single(credentials, url).await?;
+            match bind(&mut session.ldap, credentials, url).await {
+                Ok(bind_ms) => Ok((session, bind_ms)),
+                Err(error) => {
+                    // Dropping `session` aborts the driver task and closes the
+                    // socket of the rejected controller before we move on.
+                    debug!(url, error = %error, "LDAP: bind отклонён, пробую следующий контроллер");
+                    Err(error)
                 }
-                return Ok(LdapSession {
-                    ldap,
-                    url: url.to_string(),
-                    driver,
-                });
-            }
-            Err(error) => {
-                debug!(url, error = %error, "LDAP: контроллер недоступен, пробую следующий");
-                last_error = Some(classify_error(url, &error));
             }
         }
+    })
+    .await
+}
+
+/// Connects to a single controller URL without iterating the failover list.
+async fn connect_single(
+    credentials: &DirectoryCredentials<'_>,
+    url: &str,
+) -> Result<LdapSession, AppError> {
+    let start_tls = credentials.use_start_tls && url.starts_with("ldap://");
+    let mut settings = LdapConnSettings::new().set_conn_timeout(credentials.connect_timeout());
+    if start_tls {
+        settings = settings.set_starttls(true);
+    }
+    if credentials.allow_invalid_tls {
+        settings = settings.set_no_tls_verify(true);
     }
 
-    Err(last_error.unwrap_or_else(|| {
-        AppError::LdapUnreachable("ни один контроллер домена не ответил".into())
-    }))
+    let (conn, ldap) = LdapConnAsync::with_settings(settings, url)
+        .await
+        .map_err(|error| {
+            debug!(url, error = %error, "LDAP: контроллер недоступен, пробую следующий");
+            classify_error(url, &error)
+        })?;
+
+    // The connection driver must live for the whole time we work with LDAP.
+    // Unlike `ldap3::drive!`, we keep the handle to terminate
+    // the task together with the session, rather than leaving the socket until the
+    // domain controller times out.
+    let driver = tokio::spawn(async move {
+        if let Err(error) = conn.drive().await {
+            // A normal connection close after unbind also arrives
+            // here; this is not a sync error, hence debug.
+            debug!(error = %error, "LDAP: драйвер соединения завершён");
+        }
+    });
+    if start_tls {
+        info!("StartTLS выполнен для {url}");
+    }
+    Ok(LdapSession {
+        ldap,
+        url: url.to_string(),
+        driver,
+    })
 }
 
 /// Accepts one URL or a comma/semicolon separated failover list.
@@ -187,6 +235,8 @@ pub(super) async fn bind(
 }
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     #[test]
@@ -285,5 +335,59 @@ mod tests {
         let mut integrated = credentials("ldap://dc1.example.ru", Some("ignored"), false);
         integrated.use_integrated_auth = true;
         assert!(validate_transport_security(&integrated).is_ok());
+    }
+
+    #[tokio::test]
+    async fn first_success_returns_first_ok_and_skips_later_items() {
+        let items = ["a", "b", "c"];
+        let visited = Arc::new(Mutex::new(Vec::<&str>::new()));
+
+        let result = first_success(&items, |url| {
+            let url = *url;
+            let visited = Arc::clone(&visited);
+            async move {
+                visited.lock().unwrap().push(url);
+                if url == "b" {
+                    Ok(url.to_string())
+                } else {
+                    Err(AppError::LdapTimeout)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "b");
+        assert_eq!(*visited.lock().unwrap(), vec!["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn first_success_propagates_last_error_when_all_fail() {
+        let items = ["a", "b"];
+
+        let result: Result<(), AppError> = first_success(&items, |url| {
+            let url = *url;
+            async move {
+                Err(match url {
+                    "a" => AppError::LdapTimeout,
+                    _ => AppError::LdapAuth("отказ авторизации".into()),
+                })
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(AppError::LdapAuth(_))));
+    }
+
+    #[tokio::test]
+    async fn first_success_fails_with_unreachable_on_empty_list() {
+        let items: [&str; 0] = [];
+
+        let result = first_success(&items, |url| async move {
+            let _ = url;
+            Ok("не должен вызываться")
+        })
+        .await;
+
+        assert!(matches!(result, Err(AppError::LdapUnreachable(_))));
     }
 }
