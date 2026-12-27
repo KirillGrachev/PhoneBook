@@ -87,6 +87,22 @@ fn validate_external_url(url: &str) -> Result<(), AppError> {
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| AppError::Validation("Ссылка без схемы".into()))?;
 
+    // Validate scheme syntax: must start with ASCII letter, contain only
+    // ASCII letters, digits, '+', '-' or '.'.
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(AppError::Validation(format!(
+            "Схема «{scheme}» имеет недопустимый синтаксис"
+        )));
+    }
+    if !scheme
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return Err(AppError::Validation(format!(
+            "Схема «{scheme}» имеет недопустимый синтаксис"
+        )));
+    }
+
     if !ALLOWED_SCHEMES.contains(&scheme.as_str()) {
         return Err(AppError::Validation(format!(
             "Схема «{scheme}» не разрешена к открытию"
@@ -114,6 +130,8 @@ pub fn open_devtools(window: tauri::WebviewWindow) {
 /// has no console (`windows_subsystem = "windows"`) and writes nowhere.
 #[tauri::command]
 pub fn dev_log(scope: String, message: String) {
+    let scope: String = scope.chars().take(64).collect();
+    let message: String = message.chars().take(4096).collect();
     info!(target: "frontend", "[phonebook:{scope}] {message}");
 }
 
@@ -165,6 +183,24 @@ mod tests {
             assert!(
                 validate_external_url(url).is_err(),
                 "{url} должен быть отклонён"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_scheme() {
+        for url in [
+            "1http://example.com",
+            "-scheme://host",
+            ".bad://host",
+            "+plus://host",
+            "héllo://host",
+            "ht tp://host",
+            "sc!eme://host",
+        ] {
+            assert!(
+                validate_external_url(url).is_err(),
+                "{url} должен быть отклонён (недопустимая схема)"
             );
         }
     }
