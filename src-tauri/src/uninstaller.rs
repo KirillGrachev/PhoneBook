@@ -66,11 +66,48 @@ pub fn run() -> ! {
     std::process::exit(0);
 }
 
+/// Validates that `s` is a well-formed MSI product code (GUID).
+///
+/// A valid GUID string is exactly 38 characters:
+///   `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`
+/// where X is a hex digit [0-9a-fA-F] and hyphens appear at positions
+/// 9, 14, 19, and 24 (0-indexed).
+fn is_valid_product_code(s: &str) -> bool {
+    if s.len() != 38 {
+        return false;
+    }
+
+    let bytes = s.as_bytes();
+
+    if bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+
+    if bytes[9] != b'-' || bytes[14] != b'-' || bytes[19] != b'-' || bytes[24] != b'-' {
+        return false;
+    }
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if i == 0 || i == 37 {
+            continue;
+        }
+        let is_hyphen = i == 9 || i == 14 || i == 19 || i == 24;
+        if is_hyphen {
+            continue;
+        }
+        if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+
+    true
+}
+
 fn product_code_arg() -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     let index = args.iter().position(|arg| arg == "--uninstall")?;
     let candidate = args.get(index + 1)?;
-    if candidate.starts_with('{') && candidate.ends_with('}') {
+    if is_valid_product_code(candidate) {
         Some(candidate.clone())
     } else {
         None
@@ -83,6 +120,9 @@ fn find_product_code() -> Option<String> {
         .ok()?;
 
     for name in uninstall.enum_keys().flatten() {
+        if !is_valid_product_code(&name) {
+            continue;
+        }
         let Ok(key) = uninstall.open_subkey(&name) else {
             continue;
         };
@@ -254,5 +294,203 @@ fn show_error(message: &str) {
     let text = HSTRING::from(message);
     unsafe {
         MessageBoxW(None, &text, w!("KMAruda PhoneBook"), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_product_code_lowercase() {
+        assert!(is_valid_product_code(
+            "{01234567-89ab-cdef-0123-456789abcdef}"
+        ));
+    }
+
+    #[test]
+    fn valid_product_code_uppercase() {
+        assert!(is_valid_product_code(
+            "{01234567-89AB-CDEF-0123-456789ABCDEF}"
+        ));
+    }
+
+    #[test]
+    fn valid_product_code_mixed_case() {
+        assert!(is_valid_product_code(
+            "{aBcDeF12-3456-7890-abCd-ef1234567890}"
+        ));
+    }
+
+    #[test]
+    fn valid_product_code_all_zeros() {
+        assert!(is_valid_product_code(
+            "{00000000-0000-0000-0000-000000000000}"
+        ));
+    }
+
+    #[test]
+    fn valid_product_code_all_f() {
+        assert!(is_valid_product_code(
+            "{ffffffff-ffff-ffff-ffff-ffffffffffff}"
+        ));
+    }
+
+    #[test]
+    fn invalid_too_short() {
+        assert!(!is_valid_product_code(
+            "{1234567-1234-1234-1234-123456789012}"
+        ));
+    }
+
+    #[test]
+    fn invalid_too_long() {
+        assert!(!is_valid_product_code(
+            "{12345678-1234-1234-1234-1234567890123}"
+        ));
+    }
+
+    #[test]
+    fn invalid_missing_open_brace() {
+        assert!(!is_valid_product_code(
+            "12345678-1234-1234-1234-123456789012}"
+        ));
+    }
+
+    #[test]
+    fn invalid_missing_close_brace() {
+        assert!(!is_valid_product_code(
+            "{12345678-1234-1234-1234-123456789012"
+        ));
+    }
+
+    #[test]
+    fn invalid_non_hex_characters() {
+        assert!(!is_valid_product_code(
+            "{gggggggg-1234-1234-1234-123456789012}"
+        ));
+    }
+
+    #[test]
+    fn invalid_wrong_hyphen_positions() {
+        // Hyphens at wrong positions.
+        assert!(!is_valid_product_code("{123456-7812-34-1234-123456789012}"));
+    }
+
+    #[test]
+    fn invalid_no_hyphens() {
+        assert!(!is_valid_product_code("{12345678123412341234123456789012}"));
+    }
+
+    #[test]
+    fn invalid_empty_string() {
+        assert!(!is_valid_product_code(""));
+    }
+
+    #[test]
+    fn invalid_plain_text() {
+        assert!(!is_valid_product_code("hello world"));
+    }
+
+    #[test]
+    fn invalid_command_injection_semicolon() {
+        // Attempt to inject via semicolon inside braces.
+        assert!(!is_valid_product_code(
+            "{12345678-1234-1234-1234;rm -rf /}-1234567890}"
+        ));
+    }
+
+    #[test]
+    fn invalid_command_injection_ampersand() {
+        assert!(!is_valid_product_code(
+            "{1234567&calc.exe-1234-1234-1234-12345678901}"
+        ));
+    }
+
+    #[test]
+    fn invalid_command_injection_pipe() {
+        assert!(!is_valid_product_code(
+            "{1234567|calc.exe-1234-1234-1234-1234567890}"
+        ));
+    }
+
+    #[test]
+    fn invalid_command_injection_backtick() {
+        assert!(!is_valid_product_code(
+            "{`calc.exe`-1234-1234-1234-12345678901}"
+        ));
+    }
+
+    #[test]
+    fn invalid_command_injection_dollar() {
+        assert!(!is_valid_product_code(
+            "{$(calc.exe)-1234-1234-1234-1234567890}"
+        ));
+    }
+
+    #[test]
+    fn invalid_nested_braces() {
+        assert!(!is_valid_product_code(
+            "{{12345678-1234-1234-1234-12345678901}}"
+        ));
+    }
+
+    #[test]
+    fn invalid_spaces_in_guid() {
+        assert!(!is_valid_product_code(
+            "{1234567 8-1234-1234-1234-12345678901}"
+        ));
+    }
+
+    #[test]
+    fn invalid_extra_trailing_chars() {
+        assert!(!is_valid_product_code(
+            "{12345678-1234-1234-1234-12345678901}extra"
+        ));
+    }
+
+    #[test]
+    fn invalid_leading_spaces() {
+        assert!(!is_valid_product_code(
+            "  {12345678-1234-1234-1234-12345678901}"
+        ));
+    }
+
+    #[test]
+    fn invalid_trailing_spaces() {
+        assert!(!is_valid_product_code(
+            "{12345678-1234-1234-1234-12345678901}  "
+        ));
+    }
+
+    #[test]
+    fn invalid_newline_injection() {
+        assert!(!is_valid_product_code(
+            "{12345678-1234-1234-1234-1234567\n890}"
+        ));
+    }
+
+    #[test]
+    fn invalid_null_byte_injection() {
+        assert!(!is_valid_product_code(
+            "{12345678-1234-1234-1234-1234567\089}"
+        ));
+    }
+
+    #[test]
+    fn invalid_double_dash_at_wrong_position() {
+        assert!(!is_valid_product_code(
+            "{12345678--1234-1234-1234-12345678901}"
+        ));
+    }
+
+    #[test]
+    fn invalid_braces_only() {
+        assert!(!is_valid_product_code("{}"));
+    }
+
+    #[test]
+    fn invalid_single_char() {
+        assert!(!is_valid_product_code("{"));
     }
 }
