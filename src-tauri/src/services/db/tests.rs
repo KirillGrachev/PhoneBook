@@ -514,7 +514,7 @@ fn reader_without_schema_falls_back_to_main_connection() {
     let db = Db {
         conn: Arc::clone(&base.conn),
         path: None,
-        key: [0u8; 32],
+        key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_cache: Arc::new(Mutex::new(SearchCache::default())),
         // An empty DB without a schema behaves like a broken shared-cache reader.
@@ -865,7 +865,7 @@ fn encrypted_container_full_lifecycle() {
     let db2 = Db {
         conn: Arc::new(Mutex::new(conn)),
         path: Some(path.clone()),
-        key,
+        key: Arc::new(zeroize::Zeroizing::new(key)),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_cache: Arc::new(Mutex::new(SearchCache::default())),
         readers: Arc::new(Mutex::new(Vec::new())),
@@ -898,7 +898,7 @@ fn encrypted_container_full_lifecycle() {
             let db3 = Db {
                 conn: Arc::new(Mutex::new(conn)),
                 path: None,
-                key: [0u8; 32],
+                key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
                 search_generation: Arc::new(AtomicU64::new(0)),
                 search_cache: Arc::new(Mutex::new(SearchCache::default())),
                 readers: Arc::new(Mutex::new(Vec::new())),

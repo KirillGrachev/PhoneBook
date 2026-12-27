@@ -108,8 +108,8 @@ pub struct Db {
     /// Encrypted container path; `None` for in-memory databases (tests) -
     /// there flush() does not write to disk.
     path: Option<PathBuf>,
-    /// AES-256 container key (zero in tests, unused).
-    key: [u8; 32],
+    /// AES-256 container key (zeroized on last drop; zero in tests, unused).
+    key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     search_generation: Arc<AtomicU64>,
     search_cache: Arc<Mutex<SearchCache>>,
     /// Read-only connections to the same shared-cache in-memory DB. Empty in
@@ -123,7 +123,7 @@ impl Clone for Db {
         Self {
             conn: Arc::clone(&self.conn),
             path: self.path.clone(),
-            key: self.key,
+            key: Arc::clone(&self.key),
             search_generation: Arc::clone(&self.search_generation),
             search_cache: Arc::clone(&self.search_cache),
             readers: Arc::clone(&self.readers),
@@ -199,7 +199,7 @@ impl Db {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(db_path.to_path_buf()),
-            key,
+            key: Arc::new(zeroize::Zeroizing::new(key)),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(readers)),
@@ -219,7 +219,7 @@ impl Db {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
-            key: [0u8; 32],
+            key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(Vec::new())),
@@ -250,7 +250,7 @@ impl Db {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
-            key: [0u8; 32],
+            key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(readers)),
