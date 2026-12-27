@@ -206,6 +206,7 @@
   "devConsole": "Developer Console",
   "adSettingsInfo": "Active Directory integration settings are stored locally on this computer. Passwords live in the system credential store and never leave the device in plain text.",
   "settings.saveError": "Failed to save settings",
+  "settings.loadError": "Failed to load settings",
   "restore": "Restore",
   "next": "Next page",
   "prev": "Previous page",

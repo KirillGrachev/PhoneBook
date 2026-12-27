@@ -100,7 +100,13 @@ export function parseConfigFileContent(content: string, errorMessage: string): A
     throw new ConfigFileError(errorMessage);
   }
   const file = raw as Record<string, unknown>;
-  if (file.format !== CONFIG_FILE_FORMAT || typeof file.version !== 'number' || file.version > CONFIG_FILE_VERSION) {
+  if (
+    file.format !== CONFIG_FILE_FORMAT ||
+    typeof file.version !== 'number' ||
+    !Number.isInteger(file.version) ||
+    file.version < 1 ||
+    file.version > CONFIG_FILE_VERSION
+  ) {
     throw new ConfigFileError(errorMessage);
   }
   const config = file.config;
@@ -117,7 +123,10 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
     value === 'light' || value === 'dark' || value === 'system' ? value : 'system';
   const language = (value: unknown): LanguageCode => (value === 'ru' ? 'ru' : 'en');
   const bool = (value: unknown, fallback: boolean): boolean => (typeof value === 'boolean' ? value : fallback);
-  const num = (value: unknown, fallback: number): number => (typeof value === 'number' ? value : fallback);
+  // Bounds mirror the backend clamps (sync 1..168 h, LDAP timeouts 1..300 s);
+  // Number.isFinite also rejects NaN and Infinity (JSON 1e400).
+  const num = (value: unknown, fallback: number, min: number, max: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max ? value : fallback;
   const strList = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 
@@ -155,9 +164,9 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
     testMode: bool(raw.testMode, false),
     animationsEnabled: bool(raw.animationsEnabled, true),
     showAvatars: bool(raw.showAvatars, true),
-    syncIntervalHours: num(raw.syncIntervalHours, 24),
-    ldapConnectTimeoutSecs: num(raw.ldapConnectTimeoutSecs, 15),
-    ldapOperationTimeoutSecs: num(raw.ldapOperationTimeoutSecs, 30),
+    syncIntervalHours: num(raw.syncIntervalHours, 24, 1, 168),
+    ldapConnectTimeoutSecs: num(raw.ldapConnectTimeoutSecs, 15, 1, 300),
+    ldapOperationTimeoutSecs: num(raw.ldapOperationTimeoutSecs, 30, 1, 300),
     hideEmptyContacts: bool(raw.hideEmptyContacts, true),
     emailOverrides:
       typeof raw.emailOverrides === 'object' && raw.emailOverrides !== null

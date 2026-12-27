@@ -21,6 +21,8 @@ import i18n from '@/lib/i18n';
 import { useAppStore } from './useAppStore';
 
 const SAVE_DEBOUNCE_MS = 400;
+const LOAD_RETRY_ATTEMPTS = 3;
+const LOAD_RETRY_DELAY_MS = 500;
 
 interface PersistedState {
   theme: string;
@@ -64,6 +66,42 @@ function loadConfig(): Promise<AppConfigDto> {
     });
   }
   return configPromise;
+}
+
+/**
+ * Set when the initial load ultimately failed: autosave is suppressed so that
+ * default state cannot overwrite a config that is currently unreadable.
+ * Cleared only by a successful load.
+ */
+let saveSuppressed = false;
+/**
+ * Saves are serialized through one queue: a newer save must never complete
+ * before an older one, otherwise the reconciliation of the older response
+ * would clobber the newer store state.
+ */
+let saveQueue: Promise<void> = Promise.resolve();
+
+/** Retries the initial load with linear backoff: a transient IPC failure should not degrade to defaults. */
+async function loadConfigWithRetry(): Promise<AppConfigDto> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < LOAD_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      return await loadConfig();
+    } catch (error) {
+      lastError = error;
+      if (attempt < LOAD_RETRY_ATTEMPTS - 1) {
+        await new Promise((resolve) => setTimeout(resolve, LOAD_RETRY_DELAY_MS * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError;
+}
+
+function enqueueSave(value: string): void {
+  saveQueue = saveQueue.then(
+    () => persistNow(value),
+    () => persistNow(value),
+  );
 }
 
 /** The saved UI language, used before React renders the splash screen. */
@@ -149,6 +187,9 @@ async function persistNow(value: string): Promise<void> {
 }
 
 function scheduleSave(value: string): void {
+  if (saveSuppressed) {
+    return;
+  }
   pendingValue = value;
   if (saveTimer) {
     clearTimeout(saveTimer);
@@ -158,7 +199,7 @@ function scheduleSave(value: string): void {
     const value = pendingValue;
     pendingValue = null;
     if (value !== null) {
-      void persistNow(value);
+      enqueueSave(value);
     }
   }, SAVE_DEBOUNCE_MS);
 }
@@ -167,7 +208,8 @@ function scheduleSave(value: string): void {
 export const configStorage: StateStorage = {
   getItem: async (): Promise<string | null> => {
     try {
-      const config = await loadConfig();
+      const config = await loadConfigWithRetry();
+      saveSuppressed = false;
       return JSON.stringify({
         state: {
           theme: config.theme,
@@ -204,7 +246,9 @@ export const configStorage: StateStorage = {
         version: 0,
       });
     } catch (error) {
+      saveSuppressed = true;
       console.error('[configStorage] failed to load configuration', error);
+      toast.error(i18n.t('settings.loadError'), { id: 'config-load-error' });
       return null;
     }
   },
@@ -226,7 +270,10 @@ export async function flushConfigSave(): Promise<void> {
   }
   const value = pendingValue;
   pendingValue = null;
-  if (value !== null) {
+  // Drain queued saves first: queued values are older than pendingValue,
+  // so they must reach disk before the latest state.
+  await saveQueue;
+  if (value !== null && !saveSuppressed) {
     await persistNow(value);
   }
 }
