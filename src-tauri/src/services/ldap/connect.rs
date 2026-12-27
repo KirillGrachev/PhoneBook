@@ -29,12 +29,21 @@ impl Drop for LdapSession {
     }
 }
 
-/// Tries each candidate URL in order and returns the first successful
-/// result, propagating the last error when every candidate fails.
+/// Tries each candidate URL in order and returns the first successful result.
+///
+/// The loop continues to the next candidate only while `retry` accepts the
+/// error; when `retry` rejects it (auth, TLS, validation), the loop stops
+/// immediately and returns that error. Retrying terminal failures against the
+/// other controllers cannot succeed and risks an AD account lockout. When every
+/// candidate fails with retryable errors, the last classified error is returned.
 ///
 /// Extracted from the connection loop so the failover policy itself is unit
 /// testable without a live LDAP server.
-pub(super) async fn first_success<T, O, F, Fut>(items: &[T], mut attempt: F) -> Result<O, AppError>
+pub(super) async fn first_success<T, O, F, Fut>(
+    items: &[T],
+    retry: impl Fn(&AppError) -> bool,
+    mut attempt: F,
+) -> Result<O, AppError>
 where
     F: FnMut(&T) -> Fut,
     Fut: std::future::Future<Output = Result<O, AppError>>,
@@ -43,7 +52,12 @@ where
     for item in items {
         match attempt(item).await {
             Ok(value) => return Ok(value),
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                if !retry(&error) {
+                    return Err(error);
+                }
+                last_error = Some(error);
+            }
         }
     }
 
@@ -52,13 +66,22 @@ where
     }))
 }
 
+/// Failover continues only for transient bind failures (unreachable controller,
+/// timeout). Auth, TLS, protocol and validation errors are terminal: retrying
+/// them against other controllers cannot succeed and risks an AD account lockout.
+fn is_transient_bind_error(error: &AppError) -> bool {
+    matches!(error, AppError::LdapUnreachable(_) | AppError::LdapTimeout)
+}
+
 /// Connects to the first reachable controller of the failover list and binds.
 ///
 /// Previously only TCP connect iterated the list while bind ran once, so a
-/// reachable-but-refusing controller (replication lag, bad SPN, transient
-/// auth) failed the whole sync. Here both steps are retried per candidate:
-/// a bind failure on one controller falls through to the next, and the last
-/// classified error is reported when all candidates fail.
+/// reachable-but-refusing controller (replication lag, bad SPN) failed the whole
+/// sync. Here both steps are retried per candidate, but only while the failure is
+/// transient (unreachable, timeout): a terminal bind failure (auth, TLS, protocol,
+/// validation) stops the failover immediately so the other controllers are not
+/// hit with the same rejected credentials. The last classified error is reported
+/// when every candidate fails transiently.
 pub(super) async fn connect_and_bind(
     credentials: &DirectoryCredentials<'_>,
 ) -> Result<(LdapSession, u64), AppError> {
@@ -70,7 +93,7 @@ pub(super) async fn connect_and_bind(
     }
     validate_transport_security(credentials)?;
 
-    first_success(&urls, |url| {
+    first_success(&urls, is_transient_bind_error, |url| {
         // Deref before the block: the async block must not capture the
         // per-call argument reference, or the future type would embed a
         // varying lifetime and fail the single-Fut bound.
@@ -82,7 +105,11 @@ pub(super) async fn connect_and_bind(
                 Err(error) => {
                     // Dropping `session` aborts the driver task and closes the
                     // socket of the rejected controller before we move on.
-                    debug!(url, error = %error, "LDAP: bind отклонён, пробую следующий контроллер");
+                    if is_transient_bind_error(&error) {
+                        debug!(url, error = %error, "LDAP: bind не удался, пробую следующий контроллер");
+                    } else {
+                        debug!(url, error = %error, "LDAP: bind отклонён, прекращаю перебор контроллеров");
+                    }
                     Err(error)
                 }
             }
@@ -342,7 +369,7 @@ mod tests {
         let items = ["a", "b", "c"];
         let visited = Arc::new(Mutex::new(Vec::<&str>::new()));
 
-        let result = first_success(&items, |url| {
+        let result = first_success(&items, is_transient_bind_error, |url| {
             let url = *url;
             let visited = Arc::clone(&visited);
             async move {
@@ -364,25 +391,64 @@ mod tests {
     async fn first_success_propagates_last_error_when_all_fail() {
         let items = ["a", "b"];
 
-        let result: Result<(), AppError> = first_success(&items, |url| {
+        let result: Result<(), AppError> = first_success(&items, is_transient_bind_error, |url| {
             let url = *url;
             async move {
                 Err(match url {
                     "a" => AppError::LdapTimeout,
-                    _ => AppError::LdapAuth("отказ авторизации".into()),
+                    _ => AppError::LdapUnreachable("контроллер недоступен".into()),
                 })
             }
         })
         .await;
 
+        assert!(matches!(result, Err(AppError::LdapUnreachable(_))));
+    }
+
+    #[tokio::test]
+    async fn first_success_stops_on_terminal_error_without_trying_rest() {
+        let items = ["a", "b", "c"];
+        let visited = Arc::new(Mutex::new(Vec::<&str>::new()));
+
+        let result: Result<(), AppError> = first_success(&items, is_transient_bind_error, |url| {
+            let url = *url;
+            let visited = Arc::clone(&visited);
+            async move {
+                visited.lock().unwrap().push(url);
+                match url {
+                    "a" => Err(AppError::LdapTimeout),
+                    "b" => Err(AppError::LdapAuth("отказ авторизации".into())),
+                    _ => Err(AppError::LdapUnreachable("не должен вызываться".into())),
+                }
+            }
+        })
+        .await;
+
+        // "b" returned a terminal auth error, so failover stops there and "c"
+        // is never attempted.
         assert!(matches!(result, Err(AppError::LdapAuth(_))));
+        assert_eq!(*visited.lock().unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn transient_bind_error_covers_only_network_failures() {
+        assert!(is_transient_bind_error(&AppError::LdapUnreachable(
+            "x".into()
+        )));
+        assert!(is_transient_bind_error(&AppError::LdapTimeout));
+        assert!(!is_transient_bind_error(&AppError::LdapAuth("x".into())));
+        assert!(!is_transient_bind_error(&AppError::LdapTls("x".into())));
+        assert!(!is_transient_bind_error(&AppError::LdapProtocol(
+            "x".into()
+        )));
+        assert!(!is_transient_bind_error(&AppError::Validation("x".into())));
     }
 
     #[tokio::test]
     async fn first_success_fails_with_unreachable_on_empty_list() {
         let items: [&str; 0] = [];
 
-        let result = first_success(&items, |url| async move {
+        let result = first_success(&items, is_transient_bind_error, |url| async move {
             let _ = url;
             Ok("не должен вызываться")
         })
