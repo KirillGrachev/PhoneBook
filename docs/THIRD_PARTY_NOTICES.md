@@ -20,6 +20,7 @@ included or required at runtime.
 - **ldap3** — native LDAP client (Apache-2.0 / MIT).
 - **aes-gcm** — AES-256-GCM encryption of the local cache at rest
   (Apache-2.0 / MIT).
+- **zeroize** — wiping intermediate key material (Apache-2.0 / MIT).
 - **keyring** — OS secret storage (Windows Credential Manager, macOS
   Keychain, Linux keyutils) (Apache-2.0 / MIT).
 - **quick-xml** via the `phonebook-xml` crate — streaming parser for the

@@ -3,6 +3,27 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- The encrypted cache write is now an atomic rename with a single retry; if the
+  replacement still fails, the temporary container is removed, so a stale
+  `.enctmp` file never survives a failed save.
+- Unreadable cache containers (`phonebook.db.unreadable-<timestamp>`) are now
+  capped at the five newest files; older quarantined containers are
+  zero-overwritten.
+- Intermediate copies of the cache key (the hex strings read from the secret
+  store and produced by key generation) are wrapped in `Zeroizing` and wiped
+  when they leave scope. The key itself stays in memory for the app's lifetime
+  because the SQLite connection needs it; this is a known limitation.
+
+### Internal
+
+- Added the `zeroize` dependency.
+- Added unit tests for the atomic rename retry, the quarantine retention cap
+  and the guard that never removes the newest quarantined file.
+
 ## [0.2.38] - 2026-12-08
 
 ### Security

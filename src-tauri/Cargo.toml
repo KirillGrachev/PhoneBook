@@ -39,6 +39,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 rusqlite = { version = "0.41", features = ["bundled", "backup", "serialize"] }
 # Cache encryption: AES-256-GCM (pure Rust, no OpenSSL/Perl/NASM).
 aes-gcm = "0.10"
+# Zeroize intermediate key material (hex key copies) when they go out of scope.
+zeroize = "1"
 # Parsing and validating LDAP server addresses (scheme, host, userinfo).
 url = "2"
 # Native LDAP client: PowerShell and the RSAT module are no longer needed.

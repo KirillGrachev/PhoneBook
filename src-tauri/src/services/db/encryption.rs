@@ -30,6 +30,7 @@ use rusqlite::backup::Backup;
 use rusqlite::serialize::OwnedData;
 use rusqlite::{Connection, MAIN_DB};
 use tracing::warn;
+use zeroize::Zeroizing;
 
 #[cfg(windows)]
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
@@ -76,6 +77,11 @@ const VERSION_ROLLBACK: u8 = 1;
 
 /// SQLite file header length; a shorter image is not a database.
 const SQLITE_HEADER_LEN: usize = 100;
+
+/// Maximum number of quarantined containers kept on disk. A container whose
+/// key did not match is dead weight: the oldest ones beyond this limit are
+/// wiped so an unrecoverable cache does not accumulate.
+const MAX_QUARANTINE_FILES: usize = 5;
 
 /// Cache file read result.
 #[derive(Debug)]
@@ -292,13 +298,18 @@ fn unprotect_key(blob: &[u8]) -> Result<[u8; KEY_BYTES], AppError> {
 
 fn read_key(entry: &keyring::Entry) -> Result<Option<[u8; KEY_BYTES]>, AppError> {
     match entry.get_password() {
-        Ok(hex) => match parse_key_hex(&hex) {
-            Some(key) => Ok(Some(key)),
-            None => {
-                warn!(target: "db", "запись ключа базы повреждена — пробую резервную");
-                Ok(None)
+        // The hex key is wiped when it leaves scope: the parsed [u8; 32]
+        // stays alive, the intermediate string copy does not.
+        Ok(hex) => {
+            let hex = Zeroizing::new(hex);
+            match parse_key_hex(&hex) {
+                Some(key) => Ok(Some(key)),
+                None => {
+                    warn!(target: "db", "запись ключа базы повреждена — пробую резервную");
+                    Ok(None)
+                }
             }
-        },
+        }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => Err(AppError::Config(format!(
             "хранилище секретов недоступно: {error}"
@@ -307,8 +318,9 @@ fn read_key(entry: &keyring::Entry) -> Result<Option<[u8; KEY_BYTES]>, AppError>
 }
 
 fn set_key(entry: &keyring::Entry, key: &[u8; KEY_BYTES]) -> Result<(), AppError> {
+    let hex = key_hex(key);
     entry
-        .set_password(&key_hex(key))
+        .set_password(&hex)
         .map_err(|e| AppError::Config(format!("не удалось сохранить ключ базы: {e}")))
 }
 
@@ -319,8 +331,10 @@ pub fn generate_key() -> Result<[u8; KEY_BYTES], AppError> {
     Ok(key)
 }
 
-fn key_hex(key: &[u8; KEY_BYTES]) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect()
+/// Hex encoding of the database key; the copy is zeroized when dropped so
+/// the key does not linger in freed heap memory.
+fn key_hex(key: &[u8; KEY_BYTES]) -> Zeroizing<String> {
+    Zeroizing::new(key.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn parse_key_hex(hex: &str) -> Option<[u8; KEY_BYTES]> {
@@ -377,7 +391,53 @@ pub fn quarantine_database_file(path: &Path) -> Result<Option<PathBuf>, AppError
         .unwrap_or(0);
     let target = path.with_extension(format!("db.unreadable-{stamp}"));
     fs::rename(path, &target)?;
+    prune_quarantine_files(path, &target);
     Ok(Some(target))
+}
+
+/// Drop the oldest quarantined containers beyond `MAX_QUARANTINE_FILES`.
+/// The just-quarantined file is never removed. Best effort: failures are
+/// logged, never propagated, because the quarantine itself already succeeded.
+fn prune_quarantine_files(path: &Path, newest: &Path) {
+    let parent = match path.parent() {
+        Some(parent) => parent,
+        None => return,
+    };
+    let prefix = match path.file_stem().and_then(|stem| stem.to_str()) {
+        Some(stem) => format!("{stem}.db.unreadable-"),
+        None => return,
+    };
+    let mut quarantined: Vec<(u64, PathBuf)> = match fs::read_dir(parent) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let stamp = name
+                    .to_string_lossy()
+                    .strip_prefix(&prefix)?
+                    .parse::<u64>()
+                    .ok()?;
+                Some((stamp, entry.path()))
+            })
+            .collect(),
+        Err(error) => {
+            warn!(target: "db", %error, "не удалось прочитать каталог кэша для очистки карантина");
+            return;
+        }
+    };
+    if quarantined.len() <= MAX_QUARANTINE_FILES {
+        return;
+    }
+    quarantined.sort_by_key(|(stamp, _)| *stamp);
+    let excess = quarantined.len() - MAX_QUARANTINE_FILES;
+    for (_, file) in quarantined.into_iter().take(excess) {
+        if file == newest {
+            continue;
+        }
+        if let Err(error) = secure_wipe(&file) {
+            warn!(target: "db", %error, "не удалось удалить старый карантинный файл кэша");
+        }
+    }
 }
 
 /// Encrypt the database image and atomically replace the cache file.
@@ -393,8 +453,36 @@ pub fn save(path: &Path, key: &[u8; KEY_BYTES], plaintext: &[u8]) -> Result<(), 
     file.write_all(&nonce)?;
     file.write_all(&ciphertext)?;
     file.sync_all()?;
-    fs::rename(&tmp, path)?;
+    // An open handle blocks rename and delete on Windows; close it before
+    // the swap so a retry can actually replace the target.
+    drop(file);
+    rename_with_retry(&tmp, path)?;
     Ok(())
+}
+
+/// Replace the cache file with the temp container, retrying once after a
+/// short pause: Windows briefly holds the target while a handle is closing.
+/// On failure the temp file is removed so no orphan `.db.enctmp` is left.
+fn rename_with_retry(tmp: &Path, path: &Path) -> Result<(), AppError> {
+    match fs::rename(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            std::thread::sleep(Duration::from_millis(50));
+            match fs::rename(tmp, path) {
+                Ok(()) => Ok(()),
+                Err(retry_error) => {
+                    warn!(
+                        target: "db",
+                        %retry_error,
+                        first_error = %first_error,
+                        "не удалось атомарно заменить файл кэша — удаляю временный контейнер"
+                    );
+                    let _ = fs::remove_file(tmp);
+                    Err(retry_error.into())
+                }
+            }
+        }
+    }
 }
 
 /// Serialize the open database into an image.
@@ -610,5 +698,70 @@ mod tests {
         assert_eq!(read_key_file(&path).expect("read key file"), Some(expected));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("key.tmp"));
+    }
+
+    #[test]
+    fn rename_with_retry_replaces_target_and_leaves_no_temp() {
+        let path = db_path("rename");
+        let tmp = tmp_path(&path);
+        fs::write(&path, b"old").expect("write old");
+        fs::write(&tmp, b"new").expect("write tmp");
+        rename_with_retry(&tmp, &path).expect("rename");
+        assert_eq!(fs::read(&path).expect("read"), b"new");
+        assert!(!tmp.exists());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn prune_keeps_newest_quarantine_files() {
+        let dir = temp_dir().join("prune");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("prune dir");
+        let path = dir.join("x.db");
+        let stamps: Vec<u64> = (1..=MAX_QUARANTINE_FILES as u64 + 2).collect();
+        let files: Vec<(u64, PathBuf)> = stamps
+            .iter()
+            .map(|stamp| (*stamp, dir.join(format!("x.db.unreadable-{stamp}"))))
+            .collect();
+        for (_, file) in &files {
+            fs::write(file, b"quarantined").expect("write quarantine");
+        }
+        let newest = files.last().expect("newest").1.clone();
+        prune_quarantine_files(&path, &newest);
+        let keep_from = stamps.len() - MAX_QUARANTINE_FILES;
+        for (index, (stamp, file)) in files.iter().enumerate() {
+            if index < keep_from {
+                assert!(!file.exists(), "stamp {stamp} must be wiped");
+            } else {
+                assert!(file.exists(), "stamp {stamp} must survive");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_never_removes_the_newest_quarantine_file() {
+        let dir = temp_dir().join("prune-guard");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("prune-guard dir");
+        let path = dir.join("x.db");
+        // The just-quarantined file carries the oldest stamp: the guard must
+        // keep it even though it sorts first for removal.
+        let stamps: Vec<u64> = (100..100 + MAX_QUARANTINE_FILES as u64 + 2).collect();
+        let files: Vec<(u64, PathBuf)> = stamps
+            .iter()
+            .map(|stamp| (*stamp, dir.join(format!("x.db.unreadable-{stamp}"))))
+            .collect();
+        for (_, file) in &files {
+            fs::write(file, b"quarantined").expect("write quarantine");
+        }
+        let newest = files.first().expect("newest").1.clone();
+        prune_quarantine_files(&path, &newest);
+        assert!(files[0].1.exists(), "newest stamp must survive");
+        assert!(!files[1].1.exists(), "second-oldest stamp must be wiped");
+        for (_, file) in files.iter().skip(2) {
+            assert!(file.exists(), "newer stamps must survive");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
