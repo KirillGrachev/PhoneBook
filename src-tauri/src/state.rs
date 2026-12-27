@@ -105,7 +105,46 @@ fn legacy_data_dir(app: &AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join(LEGACY_DATA_DIR))
 }
 
-/// The old `%LOCALAPPDATA%\com.kmaruda.phonebook` contains only the cache,
+/// Recursively copies `src` into `dst`, creating subdirectories as needed.
+/// Each file is first copied to a temporary name and then atomically renamed
+/// into place so an interrupted copy never leaves a partial final file.
+/// If the destination file already exists it is kept (not overwritten).
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let dest_path = dst.join(entry.file_name());
+
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &dest_path)?;
+        } else if file_type.is_file() {
+            if !dest_path.exists() {
+                // Copy to a temporary name first, then atomically rename.
+                let tmp_path = dst.join(format!(
+                    ".migration-tmp-{}-{}",
+                    std::process::id(),
+                    entry.file_name().to_string_lossy()
+                ));
+                // Overwrite any stale temp file from a previous interrupted run.
+                fs::copy(entry.path(), &tmp_path)?;
+                fs::rename(&tmp_path, &dest_path)?;
+            }
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "unsupported file type for {}: {:?}",
+                    entry.path().display(),
+                    file_type
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The old `%APPDATA%\com.kmaruda.phonebook` contains only the cache,
 /// WebView2 profile and logs. After the main data is transferred it can be removed,
 /// so the profile does not keep a second, no-longer-used folder.
 fn cleanup_legacy_local_data(app: &AppHandle) {
@@ -142,18 +181,9 @@ fn migrate_legacy_dir(old_dir: &Path, new_dir: &Path) -> std::io::Result<bool> {
         }
     }
 
-    fs::create_dir_all(new_dir)?;
-    for entry in fs::read_dir(old_dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let destination = new_dir.join(entry.file_name());
-        if !destination.exists() {
-            fs::copy(entry.path(), destination)?;
-        }
-    }
-    // The files are already copied; the old directory is no longer needed.
+    // Copy everything recursively (files and subdirectories).
+    copy_dir_recursive(old_dir, new_dir)?;
+    // All entries have been transferred successfully; safe to remove old dir.
     fs::remove_dir_all(old_dir)?;
     Ok(true)
 }
@@ -206,6 +236,86 @@ mod tests {
         assert!(!old.exists());
         assert_eq!(fs::read(new.join("config.json")).expect("config"), b"new");
         assert_eq!(fs::read(new.join("phonebook.db")).expect("db"), b"old db");
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn migrates_nested_subdirectory_files() {
+        let root = temp_dir("nested");
+        let old = root.join(LEGACY_DATA_DIR);
+        let new = root.join("KMAruda PhoneBook");
+        fs::create_dir_all(&old).expect("old dir");
+        fs::create_dir_all(old.join("subdir")).expect("subdir");
+        fs::create_dir_all(old.join("subdir").join("deep")).expect("deep dir");
+        fs::write(old.join("config.json"), b"{}").expect("config");
+        fs::write(old.join("subdir").join("data.txt"), b"nested").expect("nested file");
+        fs::write(old.join("subdir").join("deep").join("inner.db"), b"deep db").expect("deep file");
+
+        assert!(migrate_legacy_dir(&old, &new).expect("migrate"));
+        assert!(!old.exists());
+        assert_eq!(fs::read(new.join("config.json")).expect("config"), b"{}");
+        assert_eq!(
+            fs::read(new.join("subdir").join("data.txt")).expect("nested file"),
+            b"nested"
+        );
+        assert_eq!(
+            fs::read(new.join("subdir").join("deep").join("inner.db")).expect("deep file"),
+            b"deep db"
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn preserves_existing_destination_files() {
+        let root = temp_dir("preserve");
+        let old = root.join(LEGACY_DATA_DIR);
+        let new = root.join("KMAruda PhoneBook");
+        fs::create_dir_all(&old).expect("old dir");
+        fs::create_dir_all(old.join("subdir")).expect("old subdir");
+        fs::create_dir_all(new.join("subdir")).expect("new subdir");
+        fs::write(old.join("config.json"), b"old config").expect("old config");
+        fs::write(old.join("phonebook.db"), b"old db").expect("old db");
+        fs::write(old.join("subdir").join("extra.txt"), b"extra old").expect("extra old");
+        fs::write(new.join("config.json"), b"new config").expect("new config");
+        fs::write(new.join("phonebook.db"), b"new db").expect("new db");
+
+        assert!(migrate_legacy_dir(&old, &new).expect("migrate"));
+        assert!(!old.exists());
+        // Existing files must be preserved.
+        assert_eq!(
+            fs::read(new.join("config.json")).expect("config"),
+            b"new config"
+        );
+        assert_eq!(fs::read(new.join("phonebook.db")).expect("db"), b"new db");
+        // Missing file from old dir should have been copied.
+        assert_eq!(
+            fs::read(new.join("subdir").join("extra.txt")).expect("extra"),
+            b"extra old"
+        );
+        fs::remove_dir_all(root).ok();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_symlink_prevents_deletion() {
+        let root = temp_dir("special");
+        let old = root.join(LEGACY_DATA_DIR);
+        let new = root.join("KMAruda PhoneBook");
+        fs::create_dir_all(&old).expect("old dir");
+        fs::write(old.join("config.json"), b"{}").expect("config");
+
+        // Create a dangling symlink which is neither file nor directory.
+        let link_path = old.join("dangling_link");
+        std::os::unix::fs::symlink("/nonexistent/target", &link_path)
+            .expect("failed to create dangling symlink for test");
+
+        // Migration should fail because of the unsupported entry.
+        let result = migrate_legacy_dir(&old, &new);
+        assert!(result.is_err());
+        // Old directory must still exist (not deleted).
+        assert!(old.exists());
+        assert!(link_path.symlink_metadata().is_ok());
+
+        fs::remove_file(&link_path).ok();
         fs::remove_dir_all(root).ok();
     }
 }
