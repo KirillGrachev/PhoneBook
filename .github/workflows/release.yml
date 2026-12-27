@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   version:
@@ -42,6 +42,10 @@ jobs:
     needs: [version, sbom]
     runs-on: windows-latest
     timeout-minutes: 90
+    # The only job that publishes: tauri-action creates the draft release and
+    # gh uploads assets / unpublishes it, which needs contents: write.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
