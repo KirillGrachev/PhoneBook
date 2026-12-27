@@ -79,7 +79,6 @@ impl Db {
     pub(crate) fn find_duplicates(&self) -> Result<Vec<DuplicateGroup>, AppError> {
         let conn = self.lock();
         let rows = Self::duplicate_rows(&conn)?;
-        drop(conn);
         Ok(cluster_duplicates(rows))
     }
 
@@ -103,13 +102,15 @@ impl Db {
     /// orphaned lookups, and resave the container. Returns the number of
     /// deleted records.
     pub fn deduplicate(&self) -> Result<usize, AppError> {
-        let groups = self.find_duplicates()?;
-        let guids: Vec<String> = groups.iter().flat_map(|g| g.remove_guids.clone()).collect();
-        if guids.is_empty() {
+        let mut conn = self.lock();
+        let rows = Self::duplicate_rows(&conn)?;
+        let groups = cluster_duplicates(rows);
+        if groups.is_empty() {
+            drop(conn);
             return Ok(0);
         }
+        let guids: Vec<String> = groups.iter().flat_map(|g| g.remove_guids.clone()).collect();
         let removed = guids.len();
-        let mut conn = self.lock();
         let tx = conn.transaction()?;
         for chunk in guids.chunks(400) {
             let placeholders = vec!["?"; chunk.len()].join(",");
@@ -217,25 +218,32 @@ fn cluster_duplicates(rows: Vec<RawRow>) -> Vec<DuplicateGroup> {
             .push(index);
     }
 
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+
     let mut groups = Vec::new();
     for indices in by_name.values().filter(|indices| indices.len() > 1) {
         let mut parent: Vec<usize> = (0..indices.len()).collect();
-        fn find(parent: &mut [usize], mut i: usize) -> usize {
-            while parent[i] != i {
-                parent[i] = parent[parent[i]];
-                i = parent[i];
-            }
-            i
-        }
-        for a in 0..indices.len() {
-            for b in (a + 1)..indices.len() {
-                let keys_a = &rows[indices[a]].contact_keys;
-                let keys_b = &rows[indices[b]].contact_keys;
-                let intersects = keys_a.iter().any(|key| keys_b.contains(key));
-                if intersects {
-                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-                    if ra != rb {
-                        parent[rb] = ra;
+        // Single-pass contact-key owner map: for each key, remember the first
+        // row index that owns it. When a later row encounters the same key,
+        // union it with the owner. This is O(total_keys) instead of O(n²·k).
+        let mut key_owner: HashMap<&str, usize> = HashMap::new();
+        for (local_idx, &global_idx) in indices.iter().enumerate() {
+            for key in &rows[global_idx].contact_keys {
+                match key_owner.get(key.as_str()) {
+                    None => {
+                        key_owner.insert(key.as_str(), local_idx);
+                    }
+                    Some(&owner) => {
+                        let (ra, rb) = (find(&mut parent, local_idx), find(&mut parent, owner));
+                        if ra != rb {
+                            parent[rb] = ra;
+                        }
                     }
                 }
             }
