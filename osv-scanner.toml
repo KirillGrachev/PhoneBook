@@ -43,3 +43,12 @@ reason = "chrono 0.4.45 is the latest release; used for LDAP timestamp parsing; 
 id = "GHSA-fc5q-39xc-vjpf"
 ignoreUntil = 2027-01-31
 reason = "picomatch 4.0.7 is the latest release; dev-only via Vite/Vitest; no fixed version yet."
+
+# zbus 5.19.0 D-Bus unknown-header-field DoS (medium, local Linux D-Bus).
+# tauri-plugin-single-instance 2.5.5 is the latest stable Tauri 2 plugin and
+# requires zbus ^5.9; the patched zbus 6.9.0 needs plugin 3.0 alpha / Tauri 3.
+# The release artifact is Windows; re-evaluate with the next stable plugin.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0724"
+ignoreUntil = 2027-01-31
+reason = "zbus 5.19 is Linux-only via tauri-plugin-single-instance 2.5.5; no stable Tauri 2 plugin with zbus 6.9; Windows-first release."
