@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -26,6 +26,15 @@ vi.mock('@/store/configStorage', () => ({
     removeItem: async () => {},
   },
   flushConfigSave: vi.fn(),
+}));
+
+vi.mock('@/lib/configExchange', () => ({
+  parseConfigFileContent: vi.fn(() => ({
+    ldapConfigs: [{ allowInvalidTls: true }],
+    externalPhonebookPaths: ['/some/path'],
+  })),
+  buildConfigPatch: vi.fn(() => ({})),
+  renderConfigFile: vi.fn(() => ''),
 }));
 
 function renderView() {
@@ -56,5 +65,29 @@ describe('SettingsTransferView', () => {
     expect(screen.getByRole('button', { name: 'settings.transferExport' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'settings.transferImport' })).toBeEnabled();
     expect(screen.getByText('settings.transferDesc')).toBeTruthy();
+  });
+
+  it('risky imported configuration requires confirmation and aborts on cancel', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+    renderView();
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+
+    const fakeFile = new File(['{}'], 'config.json', { type: 'application/json' });
+    // Mock text() to resolve '{}' so the component can read the file content.
+    fakeFile.text = vi.fn().mockResolvedValue('{}');
+
+    fireEvent.change(fileInput, { target: { files: [fakeFile] } });
+
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalled();
+    });
+
+    const { flushConfigSave } = await import('@/store/configStorage');
+    expect(flushConfigSave).not.toHaveBeenCalled();
+
+    confirmSpy.mockRestore();
   });
 });

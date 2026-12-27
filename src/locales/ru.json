@@ -311,5 +311,6 @@
   "settings.transferExportedBrowser": "Файл конфигурации скачан",
   "settings.transferImported": "Конфигурация импортирована",
   "settings.transferImportedNote": "Пароли LDAP введите заново на этом ПК",
-  "settings.transferImportFailed": "Это не файл конфигурации KMAruda PhoneBook или файл повреждён"
+  "settings.transferImportFailed": "Это не файл конфигурации KMAruda PhoneBook или файл повреждён",
+  "settings.transferImportRiskConfirm": "Импортируемая конфигурация отключает проверку TLS-сертификата для {{tls}} LDAP-подключений и ссылается на {{files}} внешних телефонных книг. Импортируйте только если доверяете этому файлу. Продолжить?"
 }

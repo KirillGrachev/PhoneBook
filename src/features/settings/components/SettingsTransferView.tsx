@@ -103,6 +103,19 @@ export function SettingsTransferView() {
       const config = isTauri()
         ? await configApi.parseConfigFile(content)
         : parseConfigFileContent(content, t('settings.transferImportFailed'));
+
+      const insecureTlsCount = (config.ldapConfigs ?? []).filter((c) => c.allowInvalidTls).length;
+      const externalFilesCount = (config.externalPhonebookPaths ?? []).length;
+
+      if (insecureTlsCount > 0 || externalFilesCount > 0) {
+        const confirmed = window.confirm(
+          t('settings.transferImportRiskConfirm', { tls: insecureTlsCount, files: externalFilesCount }),
+        );
+        if (!confirmed) {
+          return;
+        }
+      }
+
       useAppStore.setState(buildConfigPatch(config));
       flushConfigSave();
       invalidateDirectory();
