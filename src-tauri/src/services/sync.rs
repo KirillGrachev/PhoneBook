@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 use crate::error::AppError;
@@ -84,8 +83,6 @@ pub struct SyncStatus {
 #[derive(Default)]
 struct Inner {
     running: AtomicBool,
-    /// Single-flight "gate": held for the entire run.
-    gate: AsyncMutex<()>,
     running_orgs: Mutex<Vec<String>>,
     /// Last successful batch read of external XML files, keyed by path.
     external_last_refresh: Mutex<HashMap<String, Instant>>,
@@ -102,6 +99,31 @@ impl Default for SyncManager {
     }
 }
 
+/// Clears the `running` flag and emits `RunFinished` on drop, so cleanup
+/// happens even if the run panics. The flag is claimed via [`SyncManager::try_begin`].
+struct RunGuard {
+    inner: Arc<Inner>,
+    on_finish: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl RunGuard {
+    fn new(inner: Arc<Inner>, on_finish: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            inner,
+            on_finish: Some(Box::new(on_finish)),
+        }
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.inner.running.store(false, Ordering::SeqCst);
+        if let Some(on_finish) = self.on_finish.take() {
+            on_finish();
+        }
+    }
+}
+
 impl SyncManager {
     pub fn new() -> Self {
         Self {
@@ -111,6 +133,14 @@ impl SyncManager {
 
     pub fn is_running(&self) -> bool {
         self.inner.running.load(Ordering::SeqCst)
+    }
+
+    /// Atomically claims the single-flight slot. `false` when a run is active.
+    fn try_begin(&self) -> bool {
+        self.inner
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     fn mark_external_refreshed(&self, paths: &[String]) {
@@ -151,28 +181,35 @@ impl SyncManager {
     /// Starts sync in the background without blocking the caller.
     /// Returns `false` if a run is already in progress.
     pub fn spawn(&self, app: AppHandle, force: bool) -> bool {
-        if self.is_running() {
+        if !self.try_begin() {
             return false;
         }
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            manager.run(&app, force).await;
+            manager.run_claimed(app, force).await;
         });
         true
     }
 
     /// Full sync run (single-flight).
     pub async fn run(&self, app: &AppHandle, force: bool) {
-        let Ok(_guard) = self.inner.gate.try_lock() else {
+        if !self.try_begin() {
             info!("синхронизация уже выполняется — новый запуск пропущен");
             return;
-        };
-        self.inner.running.store(true, Ordering::SeqCst);
-        if let Err(e) = self.run_inner(app, force).await {
+        }
+        self.run_claimed(app.clone(), force).await;
+    }
+
+    /// Runs a claimed sync and guarantees cleanup: the `running` flag is
+    /// cleared and `RunFinished` is emitted even if the run panics.
+    async fn run_claimed(&self, app: AppHandle, force: bool) {
+        let finish_app = app.clone();
+        let _guard = RunGuard::new(self.inner.clone(), move || {
+            emit(&finish_app, SyncEvent::RunFinished)
+        });
+        if let Err(e) = self.run_inner(&app, force).await {
             warn!(error = %e, "сбой прогона синхронизации");
         }
-        self.inner.running.store(false, Ordering::SeqCst);
-        emit(app, SyncEvent::RunFinished);
     }
 
     async fn run_inner(&self, app: &AppHandle, force: bool) -> Result<(), AppError> {
@@ -547,6 +584,70 @@ mod tests {
         assert!(
             !manager.external_refresh_due(&config),
             "manual-only files never trigger the scheduler"
+        );
+    }
+
+    #[test]
+    fn try_begin_claims_single_flight_slot() {
+        let manager = SyncManager::new();
+        assert!(manager.try_begin(), "first claim succeeds");
+        assert!(
+            !manager.try_begin(),
+            "second claim is rejected while a run is active"
+        );
+        assert!(manager.is_running());
+        manager.inner.running.store(false, Ordering::SeqCst);
+        assert!(
+            manager.try_begin(),
+            "claim succeeds again once the run ended"
+        );
+    }
+
+    #[test]
+    fn run_guard_clears_flag_and_fires_on_finish_on_drop() {
+        let inner = Arc::new(Inner::default());
+        inner.running.store(true, Ordering::SeqCst);
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        {
+            let _guard = RunGuard::new(inner.clone(), move || {
+                counter_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(inner.running.load(Ordering::SeqCst));
+        }
+        assert!(
+            !inner.running.load(Ordering::SeqCst),
+            "flag cleared on drop"
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "on_finish fired exactly once"
+        );
+    }
+
+    #[test]
+    fn run_guard_cleans_up_even_when_the_run_panics() {
+        let inner = Arc::new(Inner::default());
+        inner.running.store(true, Ordering::SeqCst);
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        let inner_check = inner.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = RunGuard::new(inner, move || {
+                counter_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            panic!("simulated run failure");
+        }));
+        assert!(result.is_err());
+        assert!(
+            !inner_check.running.load(Ordering::SeqCst),
+            "flag cleared during unwind"
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "on_finish fired during unwind"
         );
     }
 }
