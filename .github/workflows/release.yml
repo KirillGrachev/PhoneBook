@@ -2,7 +2,7 @@ name: Release
 
 # Builds the release when a v* tag is pushed (the tag must match the version
 # in package.json / tauri.conf.json / Cargo.toml, checked by the version job)
-# or manually through "Run workflow".
+# or manually through "Run workflow" from the protected main branch or a tag.
 on:
   push:
     tags:
@@ -23,6 +23,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Restrict manual dispatch to main or tags
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ] && ! [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "::error::Manual workflow_dispatch is only allowed from refs/heads/main or a tag ref, got ${GITHUB_REF}"
+            exit 1
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
@@ -173,4 +180,3 @@ jobs:
           name: sbom
           path: artifacts/sbom
           if-no-files-found: error
-
