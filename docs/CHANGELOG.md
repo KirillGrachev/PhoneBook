@@ -26,6 +26,12 @@ follows [Semantic Versioning](https://semver.org/).
 - LDAP diagnostics sample search is now bounded to prevent unbounded queries.
 - The zbus 5.19 advisory exception is documented through cargo-audit,
   cargo-deny and OSV.
+- The configuration encryption key is now derived from the cache key with a
+  domain-separated SHA-256 context; legacy configs are migrated on load.
+- The MSI uninstaller validates product codes, no longer recursively removes
+  the shared ProgramData directory, and parses credential targets safely.
+- Configuration exchanges write owner-only files on Unix, reject content above
+  10 MiB, and log when certificate validation is disabled.
 
 ### Performance
 
@@ -33,6 +39,8 @@ follows [Semantic Versioning](https://semver.org/).
   are bounded and configured paths are deduplicated.
 - Search cache is invalidated after DB commits; `PRAGMA optimize` is moved
   outside transactions.
+- LDAP full selections are capped at 200,000 users and 256 MiB of thumbnails
+  to prevent unbounded memory growth.
 
 ### Fixed
 
@@ -47,6 +55,7 @@ follows [Semantic Versioning](https://semver.org/).
 ### Internal
 
 - Added the `zeroize` dependency.
+- Added the `sha2` dependency for config-key domain separation.
 - Added unit tests for the atomic rename retry, the quarantine retention cap
   and the guard that never removes the newest quarantined file.
 - Release workflow write permission is scoped to the publishing job; manual

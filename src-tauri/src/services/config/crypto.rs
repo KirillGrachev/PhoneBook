@@ -7,8 +7,8 @@
 //!
 //! The config key is derived from the database key via a domain-separated
 //! SHA-256 derivation so that the two keys are cryptographically independent.
-//! A legacy fallback (using the raw database key directly) is planned in the
-//! store to allow migration of previously encrypted configs. Tests use a fixed
+//! The store falls back to the raw database key for previously encrypted
+//! configs and re-encrypts them with the derived key on load. Tests use a fixed
 //! local key so they do not need an OS secret service.
 
 use std::path::Path;
