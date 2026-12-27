@@ -226,7 +226,7 @@ impl SyncManager {
 
         // The external phone file does not depend on AD connections: we load before
         // organization checks, so the lookup works even without the catalog.
-        refresh_external(&state.db, &config);
+        spawn_refresh_external(state.db.clone(), config.clone()).await;
         self.mark_external_refreshed(&config.external_phonebook_paths);
 
         let orgs: Vec<&LdapOrgConfig> = config
@@ -269,7 +269,7 @@ impl SyncManager {
         // the first load of the external file. Reapply the files,
         // to cut off newly appeared Yealink + AD duplicates by full name and contacts.
         if config.external_phonebook_enabled && !config.external_phonebook_paths.is_empty() {
-            refresh_external(&state.db, &config);
+            spawn_refresh_external(state.db.clone(), config.clone()).await;
             self.mark_external_refreshed(&config.external_phonebook_paths);
         }
         Ok(())
@@ -297,11 +297,21 @@ impl SyncManager {
         // A delta instead of a full sample: uSNChanged is a monotonic AD marker.
         // The delta does not see tombstones, so once a day or on a manual
         // startup we perform a full selection and remove disappeared records.
-        let meta = db
-            .sync_meta()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|meta| meta.organization == name);
+        let db_meta = db.clone();
+        let meta_name = name.clone();
+        let meta_result = tokio::task::spawn_blocking(move || db_meta.sync_meta()).await;
+        let meta = match meta_result {
+            Ok(result) => result
+                .unwrap_or_default()
+                .into_iter()
+                .find(|meta| meta.organization == meta_name),
+            Err(e) => {
+                let error = AppError::Internal(format!("sync_meta: {e}"));
+                report_failure(app, db, &name, &error).await;
+                self.set_org_running(&name, false);
+                return;
+            }
+        };
         let needs_full = force
             || meta.as_ref().and_then(|meta| meta.last_usn).is_none()
             || meta
@@ -326,7 +336,7 @@ impl SyncManager {
                 Ok(password) => password,
                 Err(error) => {
                     let error = AppError::Internal(format!("keyring: {error}"));
-                    report_failure(app, db, &name, &error);
+                    report_failure(app, db, &name, &error).await;
                     self.set_org_running(&name, false);
                     return;
                 }
@@ -382,13 +392,18 @@ impl SyncManager {
         match fetched {
             Ok(raw_users) => {
                 let user_records = records::build_records(raw_users);
-                let write = if needs_full {
-                    db.replace_org_users(&name, &user_records)
-                } else {
-                    db.merge_org_users(&name, &user_records)
-                };
-                match write {
-                    Ok(count) => {
+                let db_write = db.clone();
+                let write_name = name.clone();
+                let write_result = tokio::task::spawn_blocking(move || {
+                    if needs_full {
+                        db_write.replace_org_users(&write_name, &user_records)
+                    } else {
+                        db_write.merge_org_users(&write_name, &user_records)
+                    }
+                })
+                .await;
+                match write_result {
+                    Ok(Ok(count)) => {
                         info!(organization = %name, count, "синхронизация организации завершена");
                         emit(
                             app,
@@ -399,10 +414,14 @@ impl SyncManager {
                             },
                         );
                     }
-                    Err(e) => report_failure(app, db, &name, &e),
+                    Ok(Err(e)) => report_failure(app, db, &name, &e).await,
+                    Err(e) => {
+                        let error = AppError::Internal(format!("db write: {e}"));
+                        report_failure(app, db, &name, &error).await;
+                    }
                 }
             }
-            Err(e) => report_failure(app, db, &name, &e),
+            Err(e) => report_failure(app, db, &name, &e).await,
         }
 
         self.set_org_running(&name, false);
@@ -467,21 +486,34 @@ impl SyncManager {
             let mut external_initialized = false;
             loop {
                 let state = app.state::<AppState>().inner().clone();
-                match ConfigStore::load(&state.config_dir) {
-                    Ok(config) => {
-                        if policy::needs_sync(&state.db, &config) {
+                let config_dir = state.config_dir.clone();
+                let db_check = state.db.clone();
+                let scheduler_result = tokio::task::spawn_blocking(move || {
+                    ConfigStore::load(&config_dir).map(|config| {
+                        let needs = policy::needs_sync(&db_check, &config);
+                        (config, needs)
+                    })
+                })
+                .await;
+
+                match scheduler_result {
+                    Ok(Ok((config, needs))) => {
+                        if needs {
                             info!("кэш устарел или пуст — запускаю фоновую синхронизацию");
                             self.run(&app, false).await;
                         } else if !external_initialized || self.external_refresh_due(&config) {
                             // External files are still re-read as one atomic
                             // batch; the per-file interval decides when the
                             // batch is due.
-                            refresh_external(&state.db, &config);
+                            spawn_refresh_external(state.db.clone(), config.clone()).await;
                             self.mark_external_refreshed(&config.external_phonebook_paths);
                         }
                         external_initialized = true;
                     }
-                    Err(e) => warn!(error = %e, "планировщик: не удалось прочитать конфигурацию"),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "планировщик: не удалось прочитать конфигурацию")
+                    }
+                    Err(e) => warn!(error = %e, "планировщик: ошибка spawn_blocking"),
                 }
                 tokio::time::sleep(SCHEDULE_TICK).await;
             }
@@ -514,16 +546,33 @@ fn refresh_external(db: &Db, config: &AppConfig) {
     }
 }
 
+/// Spawns `refresh_external` on a blocking thread pool so the async runtime
+/// is not blocked by synchronous DB/file I/O. Logs JoinError if the task panics.
+async fn spawn_refresh_external(db: Db, config: AppConfig) {
+    if let Err(e) = tokio::task::spawn_blocking(move || refresh_external(&db, &config)).await {
+        warn!(error = %e, "внешний телефонный файл: ошибка spawn_blocking");
+    }
+}
+
 fn emit(app: &AppHandle, event: SyncEvent) {
     if let Err(e) = app.emit(SYNC_EVENT, event) {
         warn!(error = %e, "не удалось отправить событие синхронизации");
     }
 }
 
-fn report_failure(app: &AppHandle, db: &Db, organization: &str, error: &AppError) {
+async fn report_failure(app: &AppHandle, db: &Db, organization: &str, error: &AppError) {
     warn!(organization, error = %error, "синхронизация организации завершилась ошибкой");
-    if let Err(e) = db.set_sync_error(organization, &error.to_string()) {
-        warn!(error = %e, "не удалось записать ошибку синхронизации в sync_meta");
+    let db_err = db.clone();
+    let org_err = organization.to_string();
+    let msg_err = error.to_string();
+    match tokio::task::spawn_blocking(move || db_err.set_sync_error(&org_err, &msg_err)).await {
+        Err(join_err) => {
+            warn!(error = %join_err, "не удалось записать ошибку синхронизации в sync_meta");
+        }
+        Ok(Err(app_err)) => {
+            warn!(error = %app_err, "не удалось записать ошибку синхронизации в sync_meta");
+        }
+        Ok(Ok(())) => {}
     }
     emit(
         app,
