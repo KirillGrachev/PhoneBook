@@ -205,7 +205,6 @@ fn delete_app_data() -> Result<(), String> {
     }
 
     delete_credentials();
-    remove_old_launcher();
 
     if errors.is_empty() {
         Ok(())
@@ -281,12 +280,6 @@ fn delete_credentials() {
             .arg(format!("/delete:{target}"))
             .creation_flags(CREATE_NO_WINDOW)
             .status();
-    }
-}
-
-fn remove_old_launcher() {
-    if let Some(program_data) = std::env::var_os("ProgramData") {
-        let _ = std::fs::remove_dir_all(PathBuf::from(program_data).join("KMAruda"));
     }
 }
 
