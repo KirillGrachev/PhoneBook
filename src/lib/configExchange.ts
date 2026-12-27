@@ -130,6 +130,9 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
   const strList = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 
+  // Security: imported configs must not silently enable insecure TLS.
+  // allowInvalidTls is forced to false regardless of the file content,
+  // and hasPassword is always false (secrets are never transferred).
   const ldapConfigs: LdapOrgConfigDto[] = Array.isArray(raw.ldapConfigs)
     ? raw.ldapConfigs
         .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
@@ -139,9 +142,9 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
           baseDn: str(org.baseDn, ''),
           bindDn: typeof org.bindDn === 'string' ? org.bindDn : null,
           useStartTls: bool(org.useStartTls, false),
-          allowInvalidTls: bool(org.allowInvalidTls, false),
+          allowInvalidTls: false, // always reject invalid TLS on import
           useIntegratedAuth: bool(org.useIntegratedAuth, true),
-          hasPassword: false,
+          hasPassword: false, // passwords are never transferred via exchange files
         }))
     : [];
 
@@ -154,6 +157,15 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
           orgs: strList(group.orgs),
         }))
     : [];
+
+  // Preserve external phonebook paths for inspection but force enabled=false.
+  // The user must manually enable external file reading after import;
+  // imported configs cannot silently activate automatic external-file reads.
+  const externalPhonebookPaths = Array.isArray(raw.externalPhonebookPaths)
+    ? raw.externalPhonebookPaths.filter((path): path is string => typeof path === 'string')
+    : typeof raw.externalPhonebookPath === 'string'
+      ? [raw.externalPhonebookPath]
+      : [];
 
   return {
     theme: theme(raw.theme),
@@ -182,12 +194,8 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
     managed: bool(raw.managed, false),
     managedProfile: typeof raw.managedProfile === 'string' ? raw.managedProfile : null,
     managedRevision: typeof raw.managedRevision === 'number' ? raw.managedRevision : null,
-    externalPhonebookPaths: Array.isArray(raw.externalPhonebookPaths)
-      ? raw.externalPhonebookPaths.filter((path): path is string => typeof path === 'string')
-      : typeof raw.externalPhonebookPath === 'string'
-        ? [raw.externalPhonebookPath]
-        : [],
-    externalPhonebookEnabled: bool(raw.externalPhonebookEnabled, false),
+    externalPhonebookPaths,
+    externalPhonebookEnabled: false, // always disabled on import; user enables manually
     externalHideAdDuplicates: bool(raw.externalHideAdDuplicates, true),
     externalPhonebookIntervals:
       typeof raw.externalPhonebookIntervals === 'object' && raw.externalPhonebookIntervals !== null

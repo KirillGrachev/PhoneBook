@@ -25,6 +25,9 @@ pub const SHARE_VERSION: u32 = 1;
 /// File name suggested when exporting.
 pub const SHARE_FILE_NAME: &str = "kmaruda-org-groups.json";
 
+/// Maximum allowed size for an imported exchange file (10 MiB).
+const MAX_EXCHANGE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Contents of the organization group exchange file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +67,14 @@ impl OrgGroupsShareFile {
 
     /// Parse and validate the exchange file contents.
     pub fn parse(content: &str) -> Result<Self, AppError> {
+        if content.len() > MAX_EXCHANGE_BYTES {
+            return Err(AppError::Config(format!(
+                "Файл слишком большой ({} байт, максимум {} байт)",
+                content.len(),
+                MAX_EXCHANGE_BYTES
+            )));
+        }
+
         #[derive(Deserialize)]
         struct FormatProbe {
             #[serde(default)]
@@ -110,6 +121,18 @@ impl OrgGroupsShareFile {
                 return Err(AppError::Validation(
                     "В файле групп организаций есть группа без названия или идентификатора".into(),
                 ));
+            }
+            if group.id.chars().any(|c| c.is_control()) {
+                return Err(AppError::Validation(format!(
+                    "Идентификатор группы содержит управляющие символы: «{}»",
+                    group.id
+                )));
+            }
+            if group.name.chars().any(|c| c.is_control()) {
+                return Err(AppError::Validation(format!(
+                    "Название группы содержит управляющие символы: «{}»",
+                    group.name
+                )));
             }
             if !ids.insert(group.id.as_str()) {
                 return Err(AppError::Validation(format!(
@@ -201,6 +224,14 @@ impl ConfigShareFile {
     /// Parse and validate the exchange file contents: foreign JSON and files
     /// future versions are rejected before applying settings.
     pub fn parse(content: &str) -> Result<AppConfig, AppError> {
+        if content.len() > MAX_EXCHANGE_BYTES {
+            return Err(AppError::Config(format!(
+                "Файл конфигурации слишком большой ({} байт, максимум {} байт)",
+                content.len(),
+                MAX_EXCHANGE_BYTES
+            )));
+        }
+
         let file: Self = serde_json::from_str(content).map_err(|e| {
             AppError::Config(format!(
                 "Файл конфигурации не является корректным JSON: {e}"
@@ -219,11 +250,15 @@ impl ConfigShareFile {
             )));
         }
         let mut config = file.config;
-        // The source machine's "password saved" flag is false on this machine:
-        // secrets are stored in the system store and are not transferred.
+
+        // Imported configs must not silently enable insecure TLS or automatic
+        // external-file reads; the user can enable them manually.
         for org in &mut config.ldap_configs {
             org.has_password = false;
+            org.allow_invalid_tls = false;
         }
+        config.external_phonebook_enabled = false;
+
         Ok(config)
     }
 
@@ -337,14 +372,17 @@ mod tests {
             parsed.external_phonebook_path,
             config.external_phonebook_path
         );
+        // Paths are preserved for the user to inspect.
         assert_eq!(
             parsed.external_phonebook_paths,
             config.external_phonebook_paths
         );
-        assert!(parsed.external_phonebook_enabled);
+        // External phonebook is disabled on import; user must enable manually.
+        assert!(!parsed.external_phonebook_enabled);
         // The secret is not transferred: the password flag is reset.
         assert!(!parsed.ldap_configs[0].has_password);
-        assert!(parsed.ldap_configs[0].allow_invalid_tls);
+        // Insecure TLS is disabled on import; user must enable manually.
+        assert!(!parsed.ldap_configs[0].allow_invalid_tls);
     }
 
     #[test]
@@ -355,5 +393,28 @@ mod tests {
         assert!(ConfigShareFile::parse(future).is_err());
         let broken = "{ not json";
         assert!(ConfigShareFile::parse(broken).is_err());
+    }
+
+    #[test]
+    fn config_share_rejects_oversized_content() {
+        // Build a string that exceeds MAX_EXCHANGE_BYTES.
+        let big = "x".repeat(MAX_EXCHANGE_BYTES + 1);
+        let err = ConfigShareFile::parse(&big).expect_err("oversized");
+        assert!(matches!(err, AppError::Config(_)));
+
+        let err2 = OrgGroupsShareFile::parse(&big).expect_err("oversized groups");
+        assert!(matches!(err2, AppError::Config(_)));
+    }
+    #[test]
+    fn org_groups_rejects_control_characters() {
+        let ctrl_id = r#"{"format":"kmaruda-phonebook/org-groups","version":1,
+            "groups":[{"id":"a\u0001b","name":"X","orgs":[]}]}"#;
+        let err = OrgGroupsShareFile::parse(ctrl_id).expect_err("control in id");
+        assert!(matches!(err, AppError::Validation(_)));
+
+        let ctrl_name = r#"{"format":"kmaruda-phonebook/org-groups","version":1,
+            "groups":[{"id":"a","name":"X\u0007","orgs":[]}]}"#;
+        let err2 = OrgGroupsShareFile::parse(ctrl_name).expect_err("control in name");
+        assert!(matches!(err2, AppError::Validation(_)));
     }
 }

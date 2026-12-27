@@ -306,7 +306,7 @@
   "settings.transferExported": "Configuration exported",
   "settings.transferExportedBrowser": "Configuration file downloaded",
   "settings.transferImported": "Configuration imported",
-  "settings.transferImportedNote": "Re-enter LDAP passwords on this PC",
+  "settings.transferImportedNote": "Re-enter LDAP passwords on this PC; imported configs do not carry insecure TLS settings or enable external phonebook files",
   "settings.transferImportFailed": "Not a KMAruda PhoneBook configuration file, or the file is corrupted",
-  "settings.transferImportRiskConfirm": "Imported configuration disables TLS certificate validation for {{tls}} LDAP connection(s) and references {{files}} external phonebook file(s). Import only if you trust this file. Continue?"
+  "settings.transferImportRiskConfirm": "Imported configuration references {{files}} external phonebook file(s). They stay disabled and insecure TLS settings are not imported; enable them manually after review. Import only if you trust this file. Continue?"
 }
