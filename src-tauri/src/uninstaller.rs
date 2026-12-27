@@ -242,16 +242,43 @@ fn remove_dir_with_retries(path: &Path, errors: &mut Vec<String>) {
     if !path.exists() {
         return;
     }
+    let mut last_error = None;
     for _ in 0..3 {
-        let _ = std::fs::remove_dir_all(path);
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(e) => last_error = Some(e),
+        }
         if !path.exists() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(700));
     }
     if path.exists() {
-        errors.push(format!("не удалось удалить {}", path.display()));
+        let detail = match last_error {
+            Some(ref e) => format!(": {e}"),
+            None => String::new(),
+        };
+        errors.push(format!("не удалось удалить {}{}", path.display(), detail));
     }
+}
+
+/// Extract credential targets from `cmdkey /list` output.
+///
+/// Each line that contains the internal prefix `target=` is parsed by locating
+/// that prefix and taking everything after it as the target name. This preserves
+/// spaces and '=' characters inside the target name. Only targets ending in
+/// `.kmaruda-phonebook` are kept.
+fn parse_cmdkey_targets(output: &str) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    for line in output.lines() {
+        if let Some(pos) = line.find("target=") {
+            let target = &line[pos + 7..];
+            if target.ends_with(".kmaruda-phonebook") {
+                targets.insert(target.to_string());
+            }
+        }
+    }
+    targets
 }
 
 fn delete_credentials() {
@@ -264,14 +291,8 @@ fn delete_credentials() {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let Some(token) = line.split_whitespace().last() else {
-                continue;
-            };
-            let target = token.rsplit('=').next().unwrap_or(token);
-            if target.ends_with(".kmaruda-phonebook") {
-                targets.insert(target.to_string());
-            }
+        for target in parse_cmdkey_targets(&String::from_utf8_lossy(&output.stdout)) {
+            targets.insert(target);
         }
     }
 
@@ -485,5 +506,38 @@ mod tests {
     #[test]
     fn invalid_single_char() {
         assert!(!is_valid_product_code("{"));
+    }
+
+    #[test]
+    fn parse_cmdkey_targets_normal_target() {
+        let output = "Target: LegacyGeneric: target=db-key.kmaruda-phonebook\n\
+                      Type: Generic\n";
+        let targets = parse_cmdkey_targets(output);
+        assert_eq!(targets.len(), 1);
+        assert!(targets.contains("db-key.kmaruda-phonebook"));
+    }
+
+    #[test]
+    fn parse_cmdkey_targets_with_spaces() {
+        let output = "Target: LegacyGeneric: target=my credential with spaces.kmaruda-phonebook\n";
+        let targets = parse_cmdkey_targets(output);
+        assert_eq!(targets.len(), 1);
+        assert!(targets.contains("my credential with spaces.kmaruda-phonebook"));
+    }
+
+    #[test]
+    fn parse_cmdkey_targets_with_equals() {
+        let output = "Target: LegacyGeneric: target=foo=bar.kmaruda-phonebook\n";
+        let targets = parse_cmdkey_targets(output);
+        assert_eq!(targets.len(), 1);
+        assert!(targets.contains("foo=bar.kmaruda-phonebook"));
+    }
+
+    #[test]
+    fn parse_cmdkey_targets_non_matching_target() {
+        let output = "Target: LegacyGeneric: target=unrelated-credential\n\
+                      Target: WindowsCredential: target=other-app-key.otherapp\n";
+        let targets = parse_cmdkey_targets(output);
+        assert!(targets.is_empty());
     }
 }
