@@ -2,6 +2,7 @@
 //! network failures. Message texts are user hints, not raw codes.
 
 use ldap3::LdapError;
+use tracing::debug;
 
 use crate::error::AppError;
 
@@ -12,17 +13,19 @@ use crate::error::AppError;
 /// Turn this into a clear instruction to fill in the account.
 pub(super) fn classify_search_result(url: &str, result: &ldap3::LdapResult) -> AppError {
     let text = result.text.trim();
+    debug!(target: "ldap", rc = result.rc, raw_text = %text, "LDAP search result");
+
     let mentions_bind = text.contains("bind") || text.contains("DSID");
     if result.rc == 1 && mentions_bind {
         return AppError::LdapAuth(format!(
             "сервер {url} отклонил анонимный поиск: домен требует аутентификацию. \
              Заполните поля «Учётная запись» и «Пароль» в настройках Active Directory \
-             и сохраните пароль. Подробности: {text}"
+             и сохраните пароль."
         ));
     }
     AppError::LdapProtocol(format!(
-        "поиск завершился с кодом {} ({}), сервер: {url}",
-        result.rc, text
+        "поиск завершился с кодом {}, сервер: {url}",
+        result.rc
     ))
 }
 
@@ -35,21 +38,24 @@ pub(super) fn classify_error(url: &str, error: &LdapError) -> AppError {
         }
         LdapError::FilterParsing => AppError::Validation("Некорректный фильтр поиска LDAP".into()),
         other => {
-            let text = other.to_string();
-            let lower = text.to_lowercase();
+            let raw = other.to_string();
+            debug!(target: "ldap", error = %raw, "LDAP error");
+            let lower = raw.to_lowercase();
             if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") {
-                AppError::LdapTls(text)
+                AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {url}"))
             } else {
-                AppError::LdapProtocol(text)
+                AppError::LdapProtocol(format!("Ошибка протокола LDAP: сервер {url}"))
             }
         }
     }
 }
 
 fn classify_io_error(url: &str, io: &std::io::Error) -> AppError {
-    let text = io.to_string().to_lowercase();
-    if text.contains("certificate") || text.contains("ssl") || text.contains("tls") {
-        return AppError::LdapTls(io.to_string());
+    let raw = io.to_string();
+    debug!(target: "ldap", error = %raw, "LDAP I/O error");
+    let lower = raw.to_lowercase();
+    if lower.contains("certificate") || lower.contains("ssl") || lower.contains("tls") {
+        return AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {url}"));
     }
     use std::io::ErrorKind;
     match io.kind() {
@@ -60,7 +66,7 @@ fn classify_io_error(url: &str, io: &std::io::Error) -> AppError {
         ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
             AppError::LdapUnreachable(format!("{url} — соединение разорвано сервером"))
         }
-        _ => AppError::LdapUnreachable(format!("{url} — {io}")),
+        _ => AppError::LdapUnreachable(format!("{url} — ошибка соединения")),
     }
 }
 
@@ -69,22 +75,23 @@ fn classify_io_error(url: &str, io: &std::io::Error) -> AppError {
 /// AD returns a hexadecimal reason code in the error text
 /// (`... data 52e, v4f7c`), which we translate into an understandable message.
 pub fn auth_error_text(rc: u32, text: &str) -> String {
+    debug!(target: "ldap", rc = rc, raw_text = %text.trim(), "LDAP auth error");
+
     if rc != 49 {
-        return format!("код {rc}: {}", text.trim());
+        return format!("Ошибка аутентификации LDAP (код {rc})");
     }
-    let reason = match extract_ad_data_code(text).as_deref() {
-        Some("525") => "пользователь не найден",
-        Some("52e") => "неверный логин или пароль",
-        Some("530") => "вход с текущей станции запрещён политикой",
-        Some("531") => "вход в это время запрещён политикой",
-        Some("532") => "срок действия пароля истёк",
-        Some("533") => "учётная запись отключена",
-        Some("701") => "срок действия учётной записи истёк",
-        Some("773") => "требуется смена пароля",
-        Some("775") => "учётная запись заблокирована (превышено число попыток входа)",
-        _ => return format!("отказано в аутентификации: {}", text.trim()),
-    };
-    reason.to_string()
+    match extract_ad_data_code(text).as_deref() {
+        Some("525") => "пользователь не найден".to_string(),
+        Some("52e") => "неверный логин или пароль".to_string(),
+        Some("530") => "вход с текущей станции запрещён политикой".to_string(),
+        Some("531") => "вход в это время запрещён политикой".to_string(),
+        Some("532") => "срок действия пароля истёк".to_string(),
+        Some("533") => "учётная запись отключена".to_string(),
+        Some("701") => "срок действия учётной записи истёк".to_string(),
+        Some("773") => "требуется смена пароля".to_string(),
+        Some("775") => "учётная запись заблокирована (превышено число попыток входа)".to_string(),
+        _ => format!("Ошибка аутентификации LDAP (код {rc})"),
+    }
 }
 
 fn extract_ad_data_code(text: &str) -> Option<String> {
@@ -97,6 +104,7 @@ fn extract_ad_data_code(text: &str) -> Option<String> {
         Some(code.to_lowercase())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +147,64 @@ mod tests {
             }
             other => panic!("ожидался LdapAuth, получен {other:?}"),
         }
+    }
+
+    #[test]
+    fn raw_server_text_not_leaked_into_user_messages() {
+        // classify_search_result must not echo DSID or raw server text.
+        let result = ldap3::LdapResult {
+            rc: 1,
+            matched: String::new(),
+            text: "000004DC: LdapErr: DSID-0C090D21, comment: In order to perform this operation, a successful bind must be completed on the connection., data 0, v4f7c".into(),
+            refs: vec![],
+            ctrls: vec![],
+        };
+        let err = classify_search_result("ldap://dc1", &result);
+        let msg = match &err {
+            AppError::LdapAuth(m) => m.clone(),
+            other => panic!("ожидался LdapAuth, получен {other:?}"),
+        };
+        assert!(
+            !msg.contains("DSID"),
+            "raw DSID leaked into user message: {msg}"
+        );
+        assert!(!msg.contains("0C090D21"), "raw server hex leaked: {msg}");
+
+        // classify_search_result with non-bind rc=1 must not echo raw text.
+        let result2 = ldap3::LdapResult {
+            rc: 32,
+            matched: String::new(),
+            text: "SECRET-INTERNAL-DIAGNOSTIC noSuchObject".into(),
+            refs: vec![],
+            ctrls: vec![],
+        };
+        let err2 = classify_search_result("ldap://dc1", &result2);
+        let msg2 = match &err2 {
+            AppError::LdapProtocol(m) => m.clone(),
+            other => panic!("ожидался LdapProtocol, получен {other:?}"),
+        };
+        assert!(
+            !msg2.contains("SECRET-INTERNAL-DIAGNOSTIC"),
+            "raw text leaked: {msg2}"
+        );
+        assert!(!msg2.contains("noSuchObject"), "raw text leaked: {msg2}");
+
+        // auth_error_text for rc != 49 must not echo raw text.
+        let auth_msg = auth_error_text(52, "SECRET-AUTH-DATA insufficient-access");
+        assert!(
+            !auth_msg.contains("SECRET-AUTH-DATA"),
+            "raw auth text leaked: {auth_msg}"
+        );
+        assert!(
+            !auth_msg.contains("insufficient-access"),
+            "raw auth text leaked: {auth_msg}"
+        );
+
+        // auth_error_text for rc=49 with unknown data code must not echo raw text.
+        let auth_msg2 = auth_error_text(49, "data abc, SECRET-UNKNOWN-CODE");
+        assert!(
+            !auth_msg2.contains("SECRET-UNKNOWN-CODE"),
+            "raw auth text leaked: {auth_msg2}"
+        );
     }
 }
