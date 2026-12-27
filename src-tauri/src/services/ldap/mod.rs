@@ -28,7 +28,7 @@ pub fn user_filter_since(since: Option<i64>) -> String {
 use std::time::Instant;
 
 use ldap3::adapters::{Adapter, EntriesOnly, PagedResults};
-use ldap3::{Scope, SearchEntry, SearchResult};
+use ldap3::{Scope, SearchEntry, SearchOptions, SearchResult};
 use tracing::{debug, info};
 
 use crate::error::AppError;
@@ -155,9 +155,14 @@ pub async fn test_connection(
     let mut sample_names = Vec::new();
     let mut sample_is_truncated = false;
     if !base.is_empty() {
+        // Bound the sample search: the subtree may hold far more entries than
+        // the handful of names we display. The cap (6) is one above the display
+        // count (5) so truncation detection below still works; once exceeded the
+        // server returns rc 4 (sizeLimitExceeded), which is handled below.
         let SearchResult(entries, result) = session
             .ldap
             .with_timeout(credentials.operation_timeout())
+            .with_search_options(SearchOptions::new().sizelimit(6))
             .search(base, Scope::Subtree, USER_FILTER, vec!["displayName"])
             .await
             .map_err(|e| classify_error(&session.url, &e))?;
