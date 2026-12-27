@@ -38,6 +38,27 @@ use errors::{classify_error, classify_search_result};
 use model::{PAGE_SIZE, USER_ATTRIBUTES};
 use parse::{attr_ci, map_entry, non_empty};
 
+const MAX_FETCH_USERS: usize = 200_000;
+const MAX_FETCH_PHOTO_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Pure helper: checks whether adding a user would exceed the bounded-memory limits.
+/// Returns `Ok(())` if within limits, or `Err(AppError::LdapProtocol)` with a Russian message.
+fn check_limits(user_count: usize, photo_bytes: u64) -> Result<(), AppError> {
+    if user_count > MAX_FETCH_USERS {
+        return Err(AppError::LdapProtocol(format!(
+            "Превышен лимит количества пользователей при выборке из LDAP: {} (максимум {})",
+            user_count, MAX_FETCH_USERS
+        )));
+    }
+    if photo_bytes > MAX_FETCH_PHOTO_BYTES {
+        return Err(AppError::LdapProtocol(format!(
+            "Превышен лимит суммарного размера фотографий при выборке из LDAP: {} байт (максимум {} байт)",
+            photo_bytes, MAX_FETCH_PHOTO_BYTES
+        )));
+    }
+    Ok(())
+}
+
 /// Full cycle of selecting catalog users with paginated search.
 ///
 /// `progress` is called after each page is received - used
@@ -78,13 +99,19 @@ where
     let fetch_started = Instant::now();
     let mut pages = 0usize;
     let mut users = Vec::new();
+    let mut total_photo_bytes: u64 = 0;
     loop {
         let entry = stream
             .next()
             .await
             .map_err(|e| classify_error(&session.url, &e))?;
         let Some(entry) = entry else { break };
-        users.push(map_entry(entry));
+        let user = map_entry(entry);
+        if let Some(ref photo) = user.photo {
+            total_photo_bytes += photo.len() as u64;
+        }
+        check_limits(users.len() + 1, total_photo_bytes)?;
+        users.push(user);
         if users.len() % PAGE_SIZE as usize == 0 {
             pages += 1;
             debug!(
@@ -220,5 +247,31 @@ mod tests {
             .expect("runtime")
             .block_on(fetch_users(credentials, USER_FILTER, |_| {}));
         assert!(matches!(result, Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn check_limits_within_bounds() {
+        assert!(check_limits(1000, 1024).is_ok());
+        assert!(check_limits(MAX_FETCH_USERS, MAX_FETCH_PHOTO_BYTES).is_ok());
+        assert!(check_limits(0, 0).is_ok());
+    }
+
+    #[test]
+    fn check_limits_user_count_exceeded() {
+        let result = check_limits(MAX_FETCH_USERS + 1, 0);
+        assert!(matches!(result, Err(AppError::LdapProtocol(_))));
+        if let Err(AppError::LdapProtocol(msg)) = result {
+            assert!(msg.contains("лимит количества пользователей"));
+        }
+    }
+
+    #[test]
+    fn check_limits_photo_bytes_exceeded() {
+        let result = check_limits(1, MAX_FETCH_PHOTO_BYTES + 1);
+        assert!(matches!(result, Err(AppError::LdapProtocol(_))));
+        if let Err(AppError::LdapProtocol(msg)) = result {
+            assert!(msg.contains("лимит"));
+            assert!(msg.contains("фотографий"));
+        }
     }
 }
