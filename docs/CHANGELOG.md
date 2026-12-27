@@ -32,6 +32,8 @@ follows [Semantic Versioning](https://semver.org/).
   the shared ProgramData directory, and parses credential targets safely.
 - Configuration exchanges write owner-only files on Unix, reject content above
   10 MiB, and log when certificate validation is disabled.
+- Database key material is shared through `Arc<Zeroizing<...>>`; clones no longer
+  copy the bytes and the key is wiped when the last handle is dropped.
 
 ### Performance
 
@@ -41,6 +43,8 @@ follows [Semantic Versioning](https://semver.org/).
   outside transactions.
 - LDAP full selections are capped at 200,000 users and 256 MiB of thumbnails
   to prevent unbounded memory growth.
+- Blocking ConfigStore, SQLite and keyring work in the sync scheduler is moved
+  off the async runtime.
 
 ### Fixed
 
@@ -51,6 +55,9 @@ follows [Semantic Versioning](https://semver.org/).
 - Configuration hydration is protected: load failures are retried and reported,
   saves are serialized, and import versions and numeric bounds are validated.
 - Config containers are capped at 1 MiB to prevent oversized files.
+- Legacy application-data migration now copies nested directories recursively,
+  writes each file through a temp name before renaming, and keeps the old
+  directory when an unsupported entry prevents a complete transfer.
 
 ### Internal
 
