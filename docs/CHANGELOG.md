@@ -21,8 +21,10 @@ follows [Semantic Versioning](https://semver.org/).
   and the host is parsed safely for IPv6 and userinfo edge cases.
 - Raw LDAP server and OS error text is kept out of user-facing messages and
   written only to debug logs.
-- Configuration import confirms insecure settings (disabled TLS validation,
-  external phonebook paths) before applying them.
+- Imported configuration cannot silently enable disabled TLS validation or
+  automatic external phonebook reading; external paths are imported disabled
+  and the user must enable them after review. Exchange files are also capped at
+  10 MiB and group ids/names reject control characters.
 - LDAP diagnostics sample search is now bounded to prevent unbounded queries.
 - The zbus 5.19 advisory exception is documented through cargo-audit,
   cargo-deny and OSV.

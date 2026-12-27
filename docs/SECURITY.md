@@ -98,7 +98,9 @@ General bugs without a security impact belong in the normal issue tracker.
   configuration resets `hasPassword`.
 - **Imported files.** Configuration and organization-group exchange files are
   parsed and validated in Rust (format marker, version, allowed values) before
-  the frontend applies them.
+  the frontend applies them. Imports cannot enable disabled TLS validation or
+  automatic external phonebook reading: imported external paths are disabled
+  until the user reviews and enables them. Content is capped at 10 MiB.
 - **External phonebook XML.** Parsed in a single streaming pass with
   `quick-xml`: no DOM, no external entity resolution, an 8 MiB size cap and a
   hard failure on malformed input.
