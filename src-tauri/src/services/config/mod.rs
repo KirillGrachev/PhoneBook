@@ -227,4 +227,49 @@ mod tests {
         assert_eq!(disk.ldap_configs[0].organization, "Test KMAruda");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn legacy_config_key_is_migrated_on_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "kma-cfg-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = ConfigStore::config_path(&dir);
+
+        let config = serde_json::json!({
+            "theme": "dark",
+            "language": "en",
+            "ldapConfigs": []
+        });
+        let plaintext = serde_json::to_vec(&config).expect("serialize");
+        let legacy_key = super::crypto::legacy_config_key(&path).expect("legacy key");
+        let ciphertext = super::crypto::encrypt(&plaintext, &legacy_key).expect("legacy encrypt");
+        fs::write(&path, &ciphertext).expect("write legacy ciphertext");
+
+        let loaded = ConfigStore::load_from_disk(&path).expect("legacy migration load");
+        assert_eq!(loaded.theme, "dark");
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "temp file removed"
+        );
+
+        let raw = fs::read(&path).expect("read migrated config");
+        let derived_key = super::crypto::config_key(&path).expect("derived key");
+        let decrypted =
+            super::crypto::decrypt(&raw, &derived_key).expect("decrypt with derived key");
+        let parsed: serde_json::Value = serde_json::from_slice(&decrypted).expect("parse json");
+        assert_eq!(parsed["theme"], "dark");
+
+        assert!(
+            super::crypto::decrypt(&raw, &legacy_key).is_err(),
+            "legacy key no longer works after migration"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -85,8 +85,37 @@ impl ConfigStore {
             Err(error) => return Err(error.into()),
         };
         let plain = if crypto::is_encrypted(&bytes) {
-            let key = crypto::config_key(path)?;
-            crypto::decrypt(&bytes, &key)?
+            match crypto::config_key(path).and_then(|key| crypto::decrypt(&bytes, &key)) {
+                Ok(plain) => plain,
+                Err(primary_err) => {
+                    // Try legacy key for migration.
+                    match crypto::legacy_config_key(path)
+                        .and_then(|key| crypto::decrypt(&bytes, &key))
+                    {
+                        Ok(plain) => {
+                            // Parse to verify the legacy decryption produced valid JSON.
+                            match serde_json::from_slice::<AppConfig>(&plain) {
+                                Ok(config) => {
+                                    info!("config.json decrypted with legacy key, migrating to derived key");
+                                    if let Err(e) = Self::write_atomic(path, &config) {
+                                        warn!(error = %e, "failed to migrate config.json to derived key");
+                                    }
+                                    return Ok(config);
+                                }
+                                Err(_) => {
+                                    // Legacy key decrypted but JSON is invalid - fall through
+                                    // to the normal corrupt-JSON handling below.
+                                    plain
+                                }
+                            }
+                        }
+                        Err(_legacy_err) => {
+                            // Both keys failed - return the original config_key error.
+                            return Err(primary_err);
+                        }
+                    }
+                }
+            }
         } else {
             bytes
         };

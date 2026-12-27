@@ -5,14 +5,17 @@
 //! AES-256-GCM container instead of readable JSON:
 //! `KMPBCFG1 | nonce(12) | ciphertext+tag`.
 //!
-//! The key comes from the same protected key store as the database key
-//! (Windows Credential Manager with a DPAPI file fallback); tests use a fixed
+//! The config key is derived from the database key via a domain-separated
+//! SHA-256 derivation so that the two keys are cryptographically independent.
+//! A legacy fallback (using the raw database key directly) is planned in the
+//! store to allow migration of previously encrypted configs. Tests use a fixed
 //! local key so they do not need an OS secret service.
 
 use std::path::Path;
 
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use getrandom::getrandom;
+use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
 
@@ -24,20 +27,53 @@ const KEY_BYTES: usize = 32;
 /// or decryption work: a crafted or corrupted file must not drive the cipher.
 const MAX_CONTAINER_BYTES: usize = 1024 * 1024;
 
+/// Domain separation context for deriving the config key from the database key.
+const CONFIG_KEY_CONTEXT: &[u8] = b"kmaruda-phonebook/config-key/v1";
+
+/// Deterministic domain-separated derivation of the config encryption key.
+///
+/// Hashes `CONFIG_KEY_CONTEXT || db_key` with SHA-256 and uses the 32-byte
+/// digest as the config key. This ensures the config key is independent from
+/// the database cache key even though they share the same source material.
+pub fn derive_config_key(db_key: &[u8; KEY_BYTES]) -> [u8; KEY_BYTES] {
+    let mut hasher = Sha256::new();
+    hasher.update(CONFIG_KEY_CONTEXT);
+    hasher.update(db_key);
+    let digest = hasher.finalize();
+    let mut key = [0u8; KEY_BYTES];
+    key.copy_from_slice(&digest);
+    key
+}
+
 pub fn is_encrypted(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
-/// Load the config key. In tests this is deterministic; in production it is the
-/// same protected key material as the encrypted cache.
+/// Load the config key. In tests this returns the derived form of a fixed local
+/// key; in production it loads the database key and derives the config key from
+/// it via domain-separated SHA-256.
 #[cfg(test)]
 pub fn config_key(_path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
-    Ok([0x5a; KEY_BYTES])
+    let raw = [0x5au8; KEY_BYTES];
+    Ok(derive_config_key(&raw))
+}
+
+/// Legacy config key: in production returns the raw database key (no derivation);
+/// in tests returns the fixed local key directly. Used for migration fallback.
+#[cfg(test)]
+pub fn legacy_config_key(_path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
+    Ok([0x5au8; KEY_BYTES])
+}
+
+#[cfg(not(test))]
+pub fn legacy_config_key(path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
+    crate::services::db::encryption::database_key(path)
 }
 
 #[cfg(not(test))]
 pub fn config_key(path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
-    crate::services::db::encryption::database_key(path)
+    let db_key = crate::services::db::encryption::database_key(path)?;
+    Ok(derive_config_key(&db_key))
 }
 
 pub fn encrypt(plain: &[u8], key: &[u8; KEY_BYTES]) -> Result<Vec<u8>, AppError> {
@@ -111,5 +147,23 @@ mod tests {
         let container = encrypt(&plain, &key).expect("encrypt");
         assert_eq!(container.len(), MAX_CONTAINER_BYTES);
         assert_eq!(decrypt(&container, &key).expect("decrypt"), plain);
+    }
+
+    #[test]
+    fn derived_config_key_differs_from_database_key_and_is_deterministic() {
+        let db_key = [0x42u8; KEY_BYTES];
+        let derived1 = derive_config_key(&db_key);
+        let derived2 = derive_config_key(&db_key);
+
+        // Deterministic: same input always produces the same output.
+        assert_eq!(derived1, derived2);
+
+        // Domain-separated: the derived key must differ from the raw database key.
+        assert_ne!(derived1, db_key);
+
+        // Also verify that different database keys produce different config keys.
+        let other_db_key = [0x43u8; KEY_BYTES];
+        let other_derived = derive_config_key(&other_db_key);
+        assert_ne!(derived1, other_derived);
     }
 }
