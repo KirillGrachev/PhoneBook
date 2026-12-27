@@ -17,12 +17,40 @@ follows [Semantic Versioning](https://semver.org/).
   store and produced by key generation) are wrapped in `Zeroizing` and wiped
   when they leave scope. The key itself stays in memory for the app's lifetime
   because the SQLite connection needs it; this is a known limitation.
+- LDAP URLs are now validated strictly: embedded credentials are rejected,
+  and the host is parsed safely for IPv6 and userinfo edge cases.
+- Raw LDAP server and OS error text is kept out of user-facing messages and
+  written only to debug logs.
+- Configuration import confirms insecure settings (disabled TLS validation,
+  external phonebook paths) before applying them.
+- LDAP diagnostics sample search is now bounded to prevent unbounded queries.
+- The zbus 5.19 advisory exception is documented through cargo-audit,
+  cargo-deny and OSV.
+
+### Performance
+
+- External phonebook duplicate detection uses a normalized HashMap; file reads
+  are bounded and configured paths are deduplicated.
+- Search cache is invalidated after DB commits; `PRAGMA optimize` is moved
+  outside transactions.
+
+### Fixed
+
+- LDAP bind failure now fails over to the next domain controller, retrying only
+  transient errors; auth, TLS, protocol and validation failures are never retried.
+- Sync single-flight claim is made atomic; completion is cleared and emitted via
+  an RAII guard even on panic.
+- Configuration hydration is protected: load failures are retried and reported,
+  saves are serialized, and import versions and numeric bounds are validated.
+- Config containers are capped at 1 MiB to prevent oversized files.
 
 ### Internal
 
 - Added the `zeroize` dependency.
 - Added unit tests for the atomic rename retry, the quarantine retention cap
   and the guard that never removes the newest quarantined file.
+- Release workflow write permission is scoped to the publishing job; manual
+  release dispatch is restricted to main or tags.
 
 ## [0.2.38] - 2026-12-08
 
