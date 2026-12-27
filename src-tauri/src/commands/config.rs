@@ -15,6 +15,34 @@ use crate::state::AppState;
 
 use super::run_blocking;
 
+/// Maximum allowed size for exchange file content (10 MiB).
+const MAX_EXCHANGE_CONTENT_SIZE: usize = 10 * 1024 * 1024;
+
+/// Validate that the exchange content does not exceed the size cap.
+/// Returns `Ok(())` if within limits, or an `AppError::Config` otherwise.
+fn check_exchange_content_size(content: &str) -> Result<(), AppError> {
+    if content.len() > MAX_EXCHANGE_CONTENT_SIZE {
+        return Err(AppError::Config(format!(
+            "содержимое файла превышает допустимый размер (максимум {} MiB)",
+            MAX_EXCHANGE_CONTENT_SIZE / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+/// Set owner-only permissions (0o600) on Unix; no-op on non-Unix platforms.
+#[cfg(unix)]
+fn set_owner_only_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+/// No-op on non-Unix platforms.
+#[cfg(not(unix))]
+fn set_owner_only_permissions(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Configuration loading. Passwords are not returned - only the `hasPassword` flag.
 ///
 /// Disk I/O is moved to the blocking task pool: Tauri v2 synchronous commands
@@ -70,6 +98,7 @@ pub async fn export_org_groups_file(
         let dir = share_dir(&app)?;
         let path = dir.join(SHARE_FILE_NAME);
         std::fs::write(&path, file.render()?)?;
+        set_owner_only_permissions(&path)?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -82,6 +111,7 @@ pub async fn export_org_groups_file(
 /// (a pure function with unit tests); persistence - through the normal save_config.
 #[tauri::command]
 pub async fn parse_org_groups_file(content: String) -> Result<OrgGroupsShareFile, AppError> {
+    check_exchange_content_size(&content)?;
     run_blocking(move || OrgGroupsShareFile::parse(&content)).await
 }
 
@@ -153,6 +183,7 @@ pub async fn export_config_file(
         let dir = share_dir(&app)?;
         let path = dir.join(CONFIG_SHARE_FILE_NAME);
         std::fs::write(&path, file.render()?)?;
+        set_owner_only_permissions(&path)?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -165,6 +196,7 @@ pub async fn export_config_file(
 /// through the normal save_config.
 #[tauri::command]
 pub async fn parse_config_file(content: String) -> Result<AppConfig, AppError> {
+    check_exchange_content_size(&content)?;
     run_blocking(move || ConfigShareFile::parse(&content)).await
 }
 
@@ -178,6 +210,7 @@ fn share_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
+
 /// Connection diagnostics: bind, rootDSE, sample employee selection.
 ///
 /// `passwordOverride` allows checking a password that is not saved yet;
@@ -189,6 +222,13 @@ pub async fn test_ldap_connection(
     connect_timeout_secs: Option<u32>,
     operation_timeout_secs: Option<u32>,
 ) -> Result<ConnectionTest, AppError> {
+    if org.allow_invalid_tls {
+        warn!(
+            organization = %org.organization,
+            "небезопасный TLS (allow_invalid_tls=true) — соединение без проверки сертификата"
+        );
+    }
+
     // keyring on first access may think for seconds — we do not block
     // the async-runtime and the main window thread.
     let organization = org.organization.clone();
@@ -213,4 +253,39 @@ pub async fn test_ldap_connection(
         operation_timeout_secs: u64::from(operation_timeout_secs.unwrap_or(30).clamp(1, 300)),
     };
     ldap::test_connection(credentials).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_exchange_content_size_under_limit_is_ok() {
+        let content = "a".repeat(MAX_EXCHANGE_CONTENT_SIZE);
+        assert!(check_exchange_content_size(&content).is_ok());
+    }
+
+    #[test]
+    fn check_exchange_content_size_at_limit_is_ok() {
+        let content = "x".repeat(MAX_EXCHANGE_CONTENT_SIZE);
+        assert!(check_exchange_content_size(&content).is_ok());
+    }
+
+    #[test]
+    fn check_exchange_content_size_over_limit_returns_error() {
+        let content = "b".repeat(MAX_EXCHANGE_CONTENT_SIZE + 1);
+        let result = check_exchange_content_size(&content);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            AppError::Config(msg) => {
+                assert!(msg.contains("10 MiB"));
+            }
+            other => panic!("expected AppError::Config, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn check_exchange_content_size_empty_string_is_ok() {
+        assert!(check_exchange_content_size("").is_ok());
+    }
 }
