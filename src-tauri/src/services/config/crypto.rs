@@ -20,6 +20,9 @@ pub const MAGIC: &[u8; 8] = b"KMPBCFG1";
 const NONCE_BYTES: usize = 12;
 const HEADER_BYTES: usize = MAGIC.len() + NONCE_BYTES;
 const KEY_BYTES: usize = 32;
+/// `config.json` is small, so refuse oversized containers before any allocation
+/// or decryption work: a crafted or corrupted file must not drive the cipher.
+const MAX_CONTAINER_BYTES: usize = 1024 * 1024;
 
 pub fn is_encrypted(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
@@ -54,6 +57,11 @@ pub fn encrypt(plain: &[u8], key: &[u8; KEY_BYTES]) -> Result<Vec<u8>, AppError>
 }
 
 pub fn decrypt(data: &[u8], key: &[u8; KEY_BYTES]) -> Result<Vec<u8>, AppError> {
+    if data.len() > MAX_CONTAINER_BYTES {
+        return Err(AppError::Config(
+            "config file exceeds the maximum encrypted container size".into(),
+        ));
+    }
     if data.len() < HEADER_BYTES || !is_encrypted(data) {
         return Err(AppError::Config(
             "config file is not an encrypted container".into(),
@@ -83,5 +91,25 @@ mod tests {
         let last = broken.len() - 1;
         broken[last] ^= 0x01;
         assert!(decrypt(&broken, &key).is_err());
+    }
+
+    #[test]
+    fn rejects_containers_above_the_size_cap() {
+        let key = [0x33u8; KEY_BYTES];
+        let mut oversized = vec![0u8; MAX_CONTAINER_BYTES + 1];
+        oversized[..MAGIC.len()].copy_from_slice(MAGIC);
+        let error = decrypt(&oversized, &key).expect_err("oversized container");
+        assert!(matches!(error, AppError::Config(_)));
+        assert!(error.to_string().contains("size"));
+    }
+
+    #[test]
+    fn accepts_container_exactly_at_the_size_cap() {
+        let key = [0x33u8; KEY_BYTES];
+        let overhead = encrypt(&[], &key).expect("encrypt").len() - HEADER_BYTES;
+        let plain = vec![b'x'; MAX_CONTAINER_BYTES - HEADER_BYTES - overhead];
+        let container = encrypt(&plain, &key).expect("encrypt");
+        assert_eq!(container.len(), MAX_CONTAINER_BYTES);
+        assert_eq!(decrypt(&container, &key).expect("decrypt"), plain);
     }
 }

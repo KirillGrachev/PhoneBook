@@ -42,8 +42,9 @@ pub(super) async fn connect(
 
     let mut last_error = None;
     for url in urls {
+        let start_tls = credentials.use_start_tls && url.starts_with("ldap://");
         let mut settings = LdapConnSettings::new().set_conn_timeout(credentials.connect_timeout());
-        if credentials.use_start_tls && url.starts_with("ldap://") {
+        if start_tls {
             settings = settings.set_starttls(true);
         }
         if credentials.allow_invalid_tls {
@@ -63,8 +64,8 @@ pub(super) async fn connect(
                         debug!(error = %error, "LDAP: драйвер соединения завершён");
                     }
                 });
-                if credentials.use_start_tls {
-                    info!("StartTLS запрошен для {url}");
+                if start_tls {
+                    info!("StartTLS выполнен для {url}");
                 }
                 return Ok(LdapSession {
                     ldap,
@@ -94,11 +95,16 @@ fn url_candidates(raw: &str) -> Vec<&str> {
 }
 
 /// Extracts the host FQDN from an LDAP URL (needed for the SPN `ldap/<fqdn>` in GSSAPI).
+/// `url::Url` strips ports and `userinfo@`, but keeps IPv6 brackets on non-special
+/// schemes, so they are removed here: the SPN principal must not carry them.
+/// The raw URL is the fallback for anything that does not parse.
 #[cfg(any(windows, test))]
 fn extract_host_fqdn(url: &str) -> String {
-    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
-    host_port.split(':').next().unwrap_or(host_port).to_string()
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .map(|host| host.trim_matches(['[', ']']).to_owned())
+        .unwrap_or_else(|| url.to_owned())
 }
 
 /// Authentication: SASL GSSAPI under the current Windows session (if enabled),
@@ -191,6 +197,20 @@ mod tests {
             "dc1.kmaruda.ru"
         );
         assert_eq!(extract_host_fqdn("ldap://10.0.0.5:389/"), "10.0.0.5");
+    }
+
+    #[test]
+    fn extracts_host_from_ipv6_and_userinfo_urls() {
+        assert_eq!(extract_host_fqdn("ldap://[fd00::1]:389"), "fd00::1");
+        assert_eq!(
+            extract_host_fqdn("ldaps://[2001:db8::abcd]:636"),
+            "2001:db8::abcd"
+        );
+        assert_eq!(
+            extract_host_fqdn("ldap://user:secret@dc1.example.ru"),
+            "dc1.example.ru"
+        );
+        assert_eq!(extract_host_fqdn("ldap://DC1.EXAMPLE.RU"), "DC1.EXAMPLE.RU");
     }
 
     fn credentials<'a>(
