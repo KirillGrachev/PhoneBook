@@ -19,7 +19,6 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.invalidate_search_cache();
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
@@ -28,12 +27,11 @@ impl Db {
             insert_users(&tx, source_id, users, now)?;
             delete_vanished(&tx, source_id)?;
             cleanup_orphans(&tx)?;
-            // A full cache rebuild changes the data distribution: we update
-            // scheduler statistics after a large sync.
-            tx.execute_batch("PRAGMA optimize;")?;
             upsert_sync_meta(&tx, source_id, users.len(), max_usn(users), true)?;
         }
         tx.commit()?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        self.invalidate_search_cache();
         drop(conn);
         // The cache changed — the container on disk must stay current.
         self.flush()?;
@@ -47,7 +45,6 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.invalidate_search_cache();
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
@@ -63,6 +60,7 @@ impl Db {
             total as usize
         };
         tx.commit()?;
+        self.invalidate_search_cache();
         drop(conn);
         self.flush()?;
         Ok(total)
@@ -78,7 +76,6 @@ impl Db {
         organization: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.invalidate_search_cache();
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
@@ -92,10 +89,11 @@ impl Db {
                 rusqlite::params![source_kind::EXTERNAL, source_id],
             )?;
             cleanup_orphans(&tx)?;
-            tx.execute_batch("PRAGMA optimize;")?;
             upsert_sync_meta(&tx, source_id, users.len(), None, true)?;
         }
         tx.commit()?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        self.invalidate_search_cache();
         drop(conn);
         self.flush()?;
         Ok(users.len())
@@ -107,7 +105,6 @@ impl Db {
         &self,
         sources: &[(String, Vec<UserRecord>)],
     ) -> Result<usize, AppError> {
-        self.invalidate_search_cache();
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
@@ -124,9 +121,10 @@ impl Db {
                 total += users.len();
             }
             cleanup_orphans(&tx)?;
-            tx.execute_batch("PRAGMA optimize;")?;
         }
         tx.commit()?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        self.invalidate_search_cache();
         drop(conn);
         self.flush()?;
         Ok(total)
@@ -136,7 +134,6 @@ impl Db {
     /// or the path is unset). Returns the number of records that disappeared from results.
     /// Sync metadata is cascaded away together with sources.
     pub fn clear_external_users(&self) -> Result<usize, AppError> {
-        self.invalidate_search_cache();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let removed = tx.execute(
@@ -150,6 +147,7 @@ impl Db {
             rusqlite::params![source_kind::EXTERNAL],
         )?;
         tx.commit()?;
+        self.invalidate_search_cache();
         drop(conn);
         if removed > 0 {
             self.flush()?;
