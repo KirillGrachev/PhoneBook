@@ -173,73 +173,80 @@ pub async fn test_connection(
 ) -> Result<ConnectionTest, AppError> {
     let (mut session, bind_ms) = connect_and_bind(&credentials).await?;
 
-    // rootDSE: the server name and the domain root (a hint for Base DN).
-    let SearchResult(root_entries, root_result) = session
-        .ldap
-        .with_timeout(credentials.operation_timeout())
-        .search(
-            "",
-            Scope::Base,
-            "(objectClass=*)",
-            vec!["dnsHostName", "defaultNamingContext"],
-        )
-        .await
-        .map_err(|e| classify_error(&session.url, &e))?;
-
-    let mut server_dns_name = None;
-    let mut default_naming_context = None;
-    if root_result.rc == 0 {
-        for raw in root_entries {
-            let entry = SearchEntry::construct(raw);
-            server_dns_name = attr_ci(&entry, "dnsHostName");
-            default_naming_context = attr_ci(&entry, "defaultNamingContext");
-        }
-    } else {
-        debug!(rc = root_result.rc, "rootDSE недоступен (не критично)");
-    }
-
-    // A trial sample: we check that Base DN is valid and the search returns people.
-    let base = non_empty(credentials.base_dn.trim())
-        .or(default_naming_context.as_deref())
-        .unwrap_or_default();
-    let mut sample_names = Vec::new();
-    let mut sample_is_truncated = false;
-    if !base.is_empty() {
-        // Bound the sample search: the subtree may hold far more entries than
-        // the handful of names we display. The cap (6) is one above the display
-        // count (5) so truncation detection below still works; once exceeded the
-        // server returns rc 4 (sizeLimitExceeded), which is handled below.
-        let SearchResult(entries, result) = session
+    // Wrap all diagnostic work in an inner async block so we can always unbind.
+    let result: Result<ConnectionTest, AppError> = async {
+        // rootDSE: the server name and the domain root (a hint for Base DN).
+        let SearchResult(root_entries, root_result) = session
             .ldap
             .with_timeout(credentials.operation_timeout())
-            .with_search_options(SearchOptions::new().sizelimit(6))
-            .search(base, Scope::Subtree, USER_FILTER, vec!["displayName"])
+            .search(
+                "",
+                Scope::Base,
+                "(objectClass=*)",
+                vec!["dnsHostName", "defaultNamingContext"],
+            )
             .await
             .map_err(|e| classify_error(&session.url, &e))?;
 
-        // rc 4 = sizeLimitExceeded: the server returned the first page — enough for the test.
-        if result.rc == 0 || result.rc == 4 {
-            for raw in entries {
+        let mut server_dns_name = None;
+        let mut default_naming_context = None;
+        if root_result.rc == 0 {
+            for raw in root_entries {
                 let entry = SearchEntry::construct(raw);
-                if let Some(name) = attr_ci(&entry, "displayName") {
-                    sample_names.push(name);
-                }
+                server_dns_name = attr_ci(&entry, "dnsHostName");
+                default_naming_context = attr_ci(&entry, "defaultNamingContext");
             }
-            sample_is_truncated = sample_names.len() > 5;
-            sample_names.truncate(5);
         } else {
-            return Err(classify_search_result(&session.url, &result));
+            debug!(rc = root_result.rc, "rootDSE недоступен (не критично)");
         }
+
+        // A trial sample: we check that Base DN is valid and the search returns people.
+        let base = non_empty(credentials.base_dn.trim())
+            .or(default_naming_context.as_deref())
+            .unwrap_or_default();
+        let mut sample_names = Vec::new();
+        let mut sample_is_truncated = false;
+        if !base.is_empty() {
+            // Bound the sample search: the subtree may hold far more entries than
+            // the handful of names we display. The cap (6) is one above the display
+            // count (5) so truncation detection below still works; once exceeded the
+            // server returns rc 4 (sizeLimitExceeded), which is handled below.
+            let SearchResult(entries, result) = session
+                .ldap
+                .with_timeout(credentials.operation_timeout())
+                .with_search_options(SearchOptions::new().sizelimit(6))
+                .search(base, Scope::Subtree, USER_FILTER, vec!["displayName"])
+                .await
+                .map_err(|e| classify_error(&session.url, &e))?;
+
+            // rc 4 = sizeLimitExceeded: the server returned the first page — enough for the test.
+            if result.rc == 0 || result.rc == 4 {
+                for raw in entries {
+                    let entry = SearchEntry::construct(raw);
+                    if let Some(name) = attr_ci(&entry, "displayName") {
+                        sample_names.push(name);
+                    }
+                }
+                sample_is_truncated = sample_names.len() > 5;
+                sample_names.truncate(5);
+            } else {
+                return Err(classify_search_result(&session.url, &result));
+            }
+        }
+
+        Ok(ConnectionTest {
+            bind_ms,
+            server_dns_name,
+            default_naming_context,
+            sample_names,
+            sample_is_truncated,
+        })
     }
+    .await;
 
     let _ = session.ldap.unbind().await;
-    Ok(ConnectionTest {
-        bind_ms,
-        server_dns_name,
-        default_naming_context,
-        sample_names,
-        sample_is_truncated,
-    })
+
+    result
 }
 #[cfg(test)]
 mod tests {
