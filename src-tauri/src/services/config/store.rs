@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use crate::error::AppError;
 
@@ -26,6 +27,9 @@ const CONFIG_FILE: &str = "config.json";
 /// The keyring service is shared by all application secrets: LDAP passwords
 /// (`ldap:<org>`) and the cache encryption key (`db-key`, see `db::encryption`).
 pub(crate) const KEYRING_SERVICE: &str = "kmaruda-phonebook";
+
+const MAX_EXTERNAL_PATHS: usize = 100;
+const MAX_EXTERNAL_PATH_CHARS: usize = 4096;
 
 pub struct ConfigStore;
 
@@ -86,13 +90,14 @@ impl ConfigStore {
         };
         let plain = if crypto::is_encrypted(&bytes) {
             match crypto::config_key(path).and_then(|key| crypto::decrypt(&bytes, &key)) {
-                Ok(plain) => plain,
+                Ok(plain) => Zeroizing::new(plain),
                 Err(primary_err) => {
                     // Try legacy key for migration.
                     match crypto::legacy_config_key(path)
                         .and_then(|key| crypto::decrypt(&bytes, &key))
                     {
                         Ok(plain) => {
+                            let plain = Zeroizing::new(plain);
                             // Parse to verify the legacy decryption produced valid JSON.
                             match serde_json::from_slice::<AppConfig>(&plain) {
                                 Ok(config) => {
@@ -117,7 +122,7 @@ impl ConfigStore {
                 }
             }
         } else {
-            bytes
+            Zeroizing::new(bytes)
         };
         match serde_json::from_slice::<AppConfig>(&plain) {
             Ok(config) => Ok(config),
@@ -215,9 +220,11 @@ impl ConfigStore {
         disk.managed = false;
         disk.managed_profile = None;
         disk.managed_revision = None;
-        let json = serde_json::to_vec_pretty(&disk)
-            .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))?;
-        let key = crypto::config_key(path)?;
+        let json = Zeroizing::new(
+            serde_json::to_vec_pretty(&disk)
+                .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))?,
+        );
+        let key = Zeroizing::new(crypto::config_key(path)?);
         let encrypted = crypto::encrypt(&json, &key)?;
         let tmp = path.with_extension("json.tmp");
         let mut file = fs::File::create(&tmp)?;
@@ -314,6 +321,8 @@ fn normalize_external_paths(paths: Vec<String>, legacy: Option<String>) -> Vec<S
     };
     candidates
         .into_iter()
+        .take(MAX_EXTERNAL_PATHS)
+        .filter(|path| path.chars().count() <= MAX_EXTERNAL_PATH_CHARS)
         .map(|path| path.trim().to_string())
         .filter(|path| !path.is_empty())
         .filter(|path| seen.insert(path.to_lowercase()))
@@ -335,4 +344,69 @@ fn normalize_external_intervals(
                 .map(|hours| (path.clone(), hours.clamp(1, 168)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_external_paths_trims_and_dedupes() {
+        let paths = vec![
+            "  /home/user/contacts.csv  ".to_string(),
+            "/home/user/contacts.csv".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+        ];
+        let result = normalize_external_paths(paths, None);
+        assert_eq!(result, vec!["/home/user/contacts.csv"]);
+    }
+
+    #[test]
+    fn normalize_external_paths_case_insensitive_dedup() {
+        let paths = vec![
+            "/Home/User/Contacts.CSV".to_string(),
+            "/home/user/contacts.csv".to_string(),
+        ];
+        let result = normalize_external_paths(paths, None);
+        assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn normalize_external_paths_limits_to_max() {
+        let paths: Vec<String> = (0..200).map(|i| format!("/path/{i}.csv")).collect();
+        let result = normalize_external_paths(paths, None);
+        assert_eq!(result.len(), MAX_EXTERNAL_PATHS);
+    }
+
+    #[test]
+    fn normalize_external_paths_drops_long_paths() {
+        let long_path = "x".repeat(MAX_EXTERNAL_PATH_CHARS + 1);
+        let short_path = "/valid/path.csv".to_string();
+        let paths = vec![long_path, short_path];
+        let result = normalize_external_paths(paths, None);
+        assert_eq!(result, vec!["/valid/path.csv"]);
+    }
+
+    #[test]
+    fn normalize_external_paths_legacy_fallback() {
+        let legacy = Some("  /legacy/path.csv  ".to_string());
+        let result = normalize_external_paths(vec![], legacy);
+        assert_eq!(result, vec!["/legacy/path.csv"]);
+    }
+
+    #[test]
+    fn normalize_external_paths_prefers_list_over_legacy() {
+        let paths = vec!["/new/path.csv".to_string()];
+        let legacy = Some("/old/path.csv".to_string());
+        let result = normalize_external_paths(paths, legacy);
+        assert_eq!(result, vec!["/new/path.csv"]);
+    }
+
+    #[test]
+    fn normalize_external_paths_empty_after_filtering() {
+        let paths = vec!["".to_string(), "   ".to_string()];
+        let result = normalize_external_paths(paths, None);
+        assert!(result.is_empty());
+    }
 }
