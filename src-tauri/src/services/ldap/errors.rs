@@ -6,6 +6,30 @@ use tracing::debug;
 
 use crate::error::AppError;
 
+/// Extract only the host (and port if present) from an LDAP URL for safe display.
+/// Strips scheme, credentials, path, query, and fragment to prevent information leakage.
+fn mask_ldap_url(url: &str) -> String {
+    // Strip scheme prefix (ldap:// or ldaps://)
+    let without_scheme = url
+        .strip_prefix("ldaps://")
+        .or_else(|| url.strip_prefix("ldap://"))
+        .unwrap_or(url);
+
+    // Strip credentials if present (user:pass@host)
+    let after_creds = match without_scheme.find('@') {
+        Some(idx) => &without_scheme[idx + 1..],
+        None => without_scheme,
+    };
+
+    // Take only up to the first path separator (/), query (?), or fragment (#)
+    let host_port: String = after_creds
+        .chars()
+        .take_while(|c| *c != '/' && *c != '?' && *c != '#')
+        .collect();
+
+    host_port.to_string()
+}
+
 /// Classification of a search operation result code.
 ///
 /// The most common case in live domains: `rc=1` (operationsError) with the text
@@ -15,58 +39,67 @@ pub(super) fn classify_search_result(url: &str, result: &ldap3::LdapResult) -> A
     let text = result.text.trim();
     debug!(target: "ldap", rc = result.rc, text_len = text.len(), "LDAP search result");
 
+    let masked_url = mask_ldap_url(url);
+
     let mentions_bind = text.contains("bind") || text.contains("DSID");
     if result.rc == 1 && mentions_bind {
         return AppError::LdapAuth(format!(
-            "сервер {url} отклонил анонимный поиск: домен требует аутентификацию. \
+            "сервер {} отклонил анонимный поиск: домен требует аутентификацию. \
              Заполните поля «Учётная запись» и «Пароль» в настройках Active Directory \
-             и сохраните пароль."
+             и сохраните пароль.",
+            masked_url
         ));
     }
     AppError::LdapProtocol(format!(
-        "поиск завершился с кодом {}, сервер: {url}",
-        result.rc
+        "поиск завершился с кодом {}, сервер: {}",
+        result.rc, masked_url
     ))
 }
 
 pub(super) fn classify_error(url: &str, error: &LdapError) -> AppError {
+    let masked_url = mask_ldap_url(url);
+
     match error {
         LdapError::Timeout { .. } => AppError::LdapTimeout,
-        LdapError::Io { source } => classify_io_error(url, source),
+        LdapError::Io { source } => classify_io_error(&masked_url, source),
         LdapError::UnknownScheme(_) | LdapError::UrlParsing { .. } => {
-            AppError::Validation(format!("Некорректный адрес LDAP-сервера: {url}"))
+            AppError::Validation(format!("Некорректный адрес LDAP-сервера: {}", masked_url))
         }
         LdapError::FilterParsing => AppError::Validation("Некорректный фильтр поиска LDAP".into()),
         other => {
-            let raw = other.to_string();
-            debug!(target: "ldap", error_len = raw.len(), "LDAP error");
-            let lower = raw.to_lowercase();
+            // Avoid calling to_string() on raw error; use discriminant only for logging.
+            let error_kind = format!("{:?}", std::mem::discriminant(other));
+            debug!(target: "ldap", error_kind, "LDAP error");
+
+            // Check for TLS/SSL indicators without exposing raw error text.
+            let lower = format!("{:?}", other).to_lowercase();
             if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") {
-                AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {url}"))
+                AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {}", masked_url))
             } else {
-                AppError::LdapProtocol(format!("Ошибка протокола LDAP: сервер {url}"))
+                AppError::LdapProtocol(format!("Ошибка протокола LDAP: сервер {}", masked_url))
             }
         }
     }
 }
 
-fn classify_io_error(url: &str, io: &std::io::Error) -> AppError {
+fn classify_io_error(masked_url: &str, io: &std::io::Error) -> AppError {
     let raw = io.to_string();
     debug!(target: "ldap", kind = ?io.kind(), error_len = raw.len(), "LDAP I/O error");
     let lower = raw.to_lowercase();
     if lower.contains("certificate") || lower.contains("ssl") || lower.contains("tls") {
-        return AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {url}"));
+        return AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {}", masked_url));
     }
     use std::io::ErrorKind;
     match io.kind() {
         ErrorKind::TimedOut => AppError::LdapTimeout,
         ErrorKind::ConnectionRefused => AppError::LdapUnreachable(format!(
-            "{url} — подключение отклонено (проверьте адрес и порт)"
+            "{} — подключение отклонено (проверьте адрес и порт)",
+            masked_url
         )),
         ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
-            AppError::LdapUnreachable(format!("{url} — соединение разорвано сервером"))
+            AppError::LdapUnreachable(format!("{} — соединение разорвано сервером", masked_url))
         }
-        _ => AppError::LdapUnreachable(format!("{url} — ошибка соединения")),
+        _ => AppError::LdapUnreachable(format!("{} — ошибка соединения", masked_url)),
     }
 }
 
@@ -78,7 +111,7 @@ pub fn auth_error_text(rc: u32, text: &str) -> String {
     debug!(target: "ldap", rc = rc, text_len = text.trim().len(), "LDAP auth error");
 
     if rc != 49 {
-        return format!("Ошибка аутентификации LDAP (код {rc})");
+        return format!("Ошибка аутентификации LDAP (код {})", rc);
     }
     match extract_ad_data_code(text).as_deref() {
         Some("525") => "пользователь не найден".to_string(),
@@ -90,14 +123,19 @@ pub fn auth_error_text(rc: u32, text: &str) -> String {
         Some("701") => "срок действия учётной записи истёк".to_string(),
         Some("773") => "требуется смена пароля".to_string(),
         Some("775") => "учётная запись заблокирована (превышено число попыток входа)".to_string(),
-        _ => format!("Ошибка аутентификации LDAP (код {rc})"),
+        _ => format!("Ошибка аутентификации LDAP (код {})", rc),
     }
 }
 
 fn extract_ad_data_code(text: &str) -> Option<String> {
     let index = text.find("data ")?;
     let rest = &text[index + "data ".len()..];
-    let code: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    // Bound extraction to at most 8 hex chars to prevent DoS from malicious server responses.
+    let code: String = rest
+        .chars()
+        .take(8)
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
     if code.is_empty() {
         None
     } else {
@@ -131,6 +169,40 @@ mod tests {
     }
 
     #[test]
+    fn bounds_hex_extraction_to_prevent_dos() {
+        // Create a string with many hex chars - should be bounded to 8.
+        let long_hex = "data abcdef1234567890abcdef1234567890, v4f7c";
+        let result = extract_ad_data_code(long_hex);
+        assert!(result.is_some());
+        let code = result.unwrap();
+        assert!(
+            code.len() <= 8,
+            "hex code should be bounded to 8 chars, got {}",
+            code.len()
+        );
+    }
+
+    #[test]
+    fn masks_url_in_error_messages() {
+        // Test URL masking with various formats.
+        let url_with_creds =
+            "ldap://admin:secret@dc1.corp.example.com:389/DC=corp?bindname=CN=user";
+        let masked = mask_ldap_url(url_with_creds);
+        assert_eq!(masked, "dc1.corp.example.com:389");
+        assert!(!masked.contains("admin"));
+        assert!(!masked.contains("secret"));
+        assert!(!masked.contains("bindname"));
+
+        let url_with_path = "ldaps://secure.example.com/DC=example";
+        let masked2 = mask_ldap_url(url_with_path);
+        assert_eq!(masked2, "secure.example.com");
+
+        let simple_url = "ldap://dc1";
+        let masked3 = mask_ldap_url(simple_url);
+        assert_eq!(masked3, "dc1");
+    }
+
+    #[test]
     fn classifies_anonymous_search_rejection() {
         let result = ldap3::LdapResult {
             rc: 1,
@@ -144,6 +216,8 @@ mod tests {
             AppError::LdapAuth(message) => {
                 assert!(message.contains("аутентификацию"), "{message}");
                 assert!(message.contains("Пароль"), "{message}");
+                // Verify URL is masked (no credentials, path, etc.)
+                assert!(!message.contains("ldap://"), "URL scheme leaked: {message}");
             }
             other => panic!("ожидался LdapAuth, получен {other:?}"),
         }
@@ -206,5 +280,43 @@ mod tests {
             !auth_msg2.contains("SECRET-UNKNOWN-CODE"),
             "raw auth text leaked: {auth_msg2}"
         );
+    }
+
+    #[test]
+    fn url_masking_in_all_error_paths() {
+        // Test that classify_error masks URLs properly.
+        let sensitive_url = "ldap://user:pass@internal.corp.local:389/DC=internal?secret=data";
+
+        // Test validation error path.
+        let err = classify_error(
+            sensitive_url,
+            &LdapError::UrlParsing {
+                source: url::Url::parse("://invalid").unwrap_err(),
+            },
+        );
+        match err {
+            AppError::Validation(msg) => {
+                assert!(!msg.contains("user"), "credentials leaked: {msg}");
+                assert!(!msg.contains("pass"), "credentials leaked: {msg}");
+                assert!(!msg.contains("secret"), "query params leaked: {msg}");
+            }
+            other => panic!("ожидался Validation, получен {other:?}"),
+        }
+
+        // Test I/O error path with connection refused.
+        let io_err =
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
+        let err2 = classify_io_error(&mask_ldap_url(sensitive_url), &io_err);
+        match err2 {
+            AppError::LdapUnreachable(msg) => {
+                assert!(!msg.contains("user"), "credentials leaked: {msg}");
+                assert!(!msg.contains("pass"), "credentials leaked: {msg}");
+                assert!(
+                    msg.contains("internal.corp.local"),
+                    "host should be visible: {msg}"
+                );
+            }
+            other => panic!("ожидался LdapUnreachable, получен {other:?}"),
+        }
     }
 }
