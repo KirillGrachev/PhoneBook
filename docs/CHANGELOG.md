@@ -22,7 +22,8 @@ follows [Semantic Versioning](https://semver.org/).
 - Raw LDAP server and OS error text is kept out of user-facing messages and
   logs; diagnostics record only result codes, I/O kinds and text lengths.
 - LDAP user filters are now an opaque type constructed only from a numeric uSN,
-  and `fetch_users` always unbinds the session, including on failure paths.
+  and both `fetch_users` and `test_connection` always unbind the session,
+  including on failure paths.
 - Imported configuration cannot silently enable disabled TLS validation or
   automatic external phonebook reading; external paths are imported disabled
   and the user must enable them after review. Exchange files are also capped at
