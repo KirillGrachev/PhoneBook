@@ -13,7 +13,7 @@ use crate::error::AppError;
 /// Turn this into a clear instruction to fill in the account.
 pub(super) fn classify_search_result(url: &str, result: &ldap3::LdapResult) -> AppError {
     let text = result.text.trim();
-    debug!(target: "ldap", rc = result.rc, raw_text = %text, "LDAP search result");
+    debug!(target: "ldap", rc = result.rc, text_len = text.len(), "LDAP search result");
 
     let mentions_bind = text.contains("bind") || text.contains("DSID");
     if result.rc == 1 && mentions_bind {
@@ -39,7 +39,7 @@ pub(super) fn classify_error(url: &str, error: &LdapError) -> AppError {
         LdapError::FilterParsing => AppError::Validation("Некорректный фильтр поиска LDAP".into()),
         other => {
             let raw = other.to_string();
-            debug!(target: "ldap", error = %raw, "LDAP error");
+            debug!(target: "ldap", error_len = raw.len(), "LDAP error");
             let lower = raw.to_lowercase();
             if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") {
                 AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {url}"))
@@ -52,7 +52,7 @@ pub(super) fn classify_error(url: &str, error: &LdapError) -> AppError {
 
 fn classify_io_error(url: &str, io: &std::io::Error) -> AppError {
     let raw = io.to_string();
-    debug!(target: "ldap", error = %raw, "LDAP I/O error");
+    debug!(target: "ldap", kind = ?io.kind(), error_len = raw.len(), "LDAP I/O error");
     let lower = raw.to_lowercase();
     if lower.contains("certificate") || lower.contains("ssl") || lower.contains("tls") {
         return AppError::LdapTls(format!("Ошибка TLS/SSL при подключении к {url}"));
@@ -75,7 +75,7 @@ fn classify_io_error(url: &str, io: &std::io::Error) -> AppError {
 /// AD returns a hexadecimal reason code in the error text
 /// (`... data 52e, v4f7c`), which we translate into an understandable message.
 pub fn auth_error_text(rc: u32, text: &str) -> String {
-    debug!(target: "ldap", rc = rc, raw_text = %text.trim(), "LDAP auth error");
+    debug!(target: "ldap", rc = rc, text_len = text.trim().len(), "LDAP auth error");
 
     if rc != 49 {
         return format!("Ошибка аутентификации LDAP (код {rc})");
