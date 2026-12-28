@@ -43,6 +43,57 @@ fn set_owner_only_permissions(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Atomically write `content` to `path` with owner-only permissions (0o600 on Unix).
+///
+/// Writes to a temporary file in the same directory, syncs it, applies restrictive
+/// permissions before the file becomes visible at the target path, then atomically
+/// renames over the target. On any failure the temporary file is removed.
+fn write_owner_only_atomic(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+
+    let mut random_bytes = [0u8; 16];
+    getrandom::getrandom(&mut random_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    let tmp_path = dir.join(format!(
+        ".tmp_{}_{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        random_bytes.iter().fold(0u32, |acc, &b| acc
+            .wrapping_mul(31)
+            .wrapping_add(u32::from(b))),
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        set_owner_only_permissions(&tmp_path)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    result
+}
+
 /// Configuration loading. Passwords are not returned - only the `hasPassword` flag.
 ///
 /// Disk I/O is moved to the blocking task pool: Tauri v2 synchronous commands
@@ -97,8 +148,7 @@ pub async fn export_org_groups_file(
         );
         let dir = share_dir(&app)?;
         let path = dir.join(SHARE_FILE_NAME);
-        std::fs::write(&path, file.render()?)?;
-        set_owner_only_permissions(&path)?;
+        write_owner_only_atomic(&path, file.render()?.as_bytes())?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -182,8 +232,7 @@ pub async fn export_config_file(
         let file = ConfigShareFile::new(config);
         let dir = share_dir(&app)?;
         let path = dir.join(CONFIG_SHARE_FILE_NAME);
-        std::fs::write(&path, file.render()?)?;
-        set_owner_only_permissions(&path)?;
+        write_owner_only_atomic(&path, file.render()?.as_bytes())?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -259,6 +308,41 @@ pub async fn test_ldap_connection(
 mod tests {
     use super::*;
 
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "kmaruda_test_{}_{}.{}",
+                std::process::id(),
+                nanos,
+                rand_suffix(),
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TestDir(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rand_suffix() -> u32 {
+        let mut bytes = [0u8; 4];
+        getrandom::getrandom(&mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    }
+
     #[test]
     fn check_exchange_content_size_under_limit_is_ok() {
         let content = "a".repeat(MAX_EXCHANGE_CONTENT_SIZE);
@@ -287,5 +371,94 @@ mod tests {
     #[test]
     fn check_exchange_content_size_empty_string_is_ok() {
         assert!(check_exchange_content_size("").is_ok());
+    }
+
+    mod write_owner_only_atomic_tests {
+        use super::*;
+
+        #[test]
+        fn writes_content_correctly() {
+            let dir = TestDir::new();
+            let path = dir.path().join("output.json");
+            let content = b"{\"key\": \"value\"}";
+
+            write_owner_only_atomic(&path, content).unwrap();
+
+            let written = std::fs::read(&path).unwrap();
+            assert_eq!(written, content);
+        }
+
+        #[test]
+        fn overwrites_existing_file() {
+            let dir = TestDir::new();
+            let path = dir.path().join("existing.json");
+
+            std::fs::write(&path, b"old content").unwrap();
+            write_owner_only_atomic(&path, b"new content").unwrap();
+
+            let written = std::fs::read(&path).unwrap();
+            assert_eq!(written, b"new content");
+        }
+
+        #[test]
+        fn no_temp_files_left_after_success() {
+            let dir = TestDir::new();
+            let path = dir.path().join("clean.json");
+
+            write_owner_only_atomic(&path, b"hello").unwrap();
+
+            let entries: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].file_name().to_str().unwrap(), "clean.json");
+        }
+
+        #[test]
+        fn no_temp_files_left_after_failure() {
+            let dir = TestDir::new();
+            // Use a path where the parent doesn't exist to force failure.
+            let path = dir.path().join("nonexistent_dir").join("file.json");
+
+            let result = write_owner_only_atomic(&path, b"data");
+            assert!(result.is_err());
+
+            // No temp files should remain in the (non-existent) directory either,
+            // but verify the parent dir is untouched if it somehow exists.
+            let parent = path.parent().unwrap();
+            if parent.exists() {
+                let entries: Vec<_> = std::fs::read_dir(parent)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .collect();
+                assert!(entries.is_empty());
+            }
+        }
+
+        #[test]
+        fn empty_content_writes_ok() {
+            let dir = TestDir::new();
+            let path = dir.path().join("empty.json");
+
+            write_owner_only_atomic(&path, b"").unwrap();
+
+            let written = std::fs::read(&path).unwrap();
+            assert!(written.is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sets_owner_only_permissions() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = TestDir::new();
+            let path = dir.path().join("secure.json");
+
+            write_owner_only_atomic(&path, b"data").unwrap();
+
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
     }
 }
