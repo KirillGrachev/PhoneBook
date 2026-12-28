@@ -1865,3 +1865,81 @@ fn repeated_external_refresh_does_not_accumulate_rows() {
         "two AD sources + external"
     );
 }
+
+#[test]
+fn deferred_org_write_does_not_persist_until_flush() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "phonebook-deferred-{}-{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("phonebook.db");
+    encryption::wipe_database_files(&path).expect("clean");
+    let key = encryption::generate_key().expect("key");
+    let org = "test-org";
+    let db = Db::open_in_memory().unwrap();
+    db.replace_org_users(org, &[record("g1", org, "Alice", "Eng", "1234")])
+        .unwrap();
+    let image = {
+        let mut conn = db.lock();
+        encryption::serialize(&mut conn).expect("serialize")
+    };
+    encryption::save(&path, &key, &image).unwrap();
+    let pre_bytes = std::fs::read(&path).unwrap();
+    let outcome = encryption::load(&path, &key).unwrap();
+    let mut conn2 = rusqlite::Connection::open_in_memory().unwrap();
+    match outcome {
+        encryption::LoadOutcome::Bytes(bytes) => {
+            encryption::restore(&mut conn2, &bytes).unwrap();
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let db2 = Db {
+        conn: std::sync::Arc::new(std::sync::Mutex::new(conn2)),
+        path: Some(path.clone()),
+        key: std::sync::Arc::new(zeroize::Zeroizing::new(key)),
+        search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        search_cache: std::sync::Arc::new(std::sync::Mutex::new(SearchCache::default())),
+        readers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let g1 = record("g1", org, "Alice", "Eng", "1234");
+    let g2 = record("g2", org, "Bob", "Sales", "5678");
+    db2.replace_org_users_deferred(org, &[g1, g2]).unwrap();
+    let after_deferred = std::fs::read(&path).unwrap();
+    assert_eq!(
+        pre_bytes, after_deferred,
+        "deferred write must not persist until flush"
+    );
+    db2.flush().unwrap();
+    let after_flush = std::fs::read(&path).unwrap();
+    assert_ne!(
+        pre_bytes, after_flush,
+        "flush must persist deferred changes"
+    );
+    let outcome2 = encryption::load(&path, &key).unwrap();
+    let mut verify_conn = rusqlite::Connection::open_in_memory().unwrap();
+    match outcome2 {
+        encryption::LoadOutcome::Bytes(bytes) => {
+            encryption::restore(&mut verify_conn, &bytes).unwrap();
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let verify_db = Db {
+        conn: std::sync::Arc::new(std::sync::Mutex::new(verify_conn)),
+        path: None,
+        key: std::sync::Arc::new(zeroize::Zeroizing::new(key)),
+        search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        search_cache: std::sync::Arc::new(std::sync::Mutex::new(SearchCache::default())),
+        readers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let count = verify_db.count().expect("count");
+    assert_eq!(count, 2);
+    drop(db2);
+    encryption::wipe_database_files(&path).expect("clean");
+    let _ = std::fs::remove_dir_all(&dir);
+}
