@@ -70,8 +70,9 @@ follows [Semantic Versioning](https://semver.org/).
   saves are serialized, and import versions and numeric bounds are validated.
 - Config containers are capped at 1 MiB to prevent oversized files.
 - Legacy application-data migration now copies nested directories recursively,
-  writes each file through a temp name before renaming, and keeps the old
-  directory when an unsupported entry prevents a complete transfer.
+  uses unpredictable `create_new` temp files, fsync and permission preservation
+  before atomic rename, and keeps the old directory when an unsupported entry
+  prevents a complete transfer.
 
 ### Internal
 
