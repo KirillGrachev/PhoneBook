@@ -105,10 +105,17 @@ fn legacy_data_dir(app: &AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join(LEGACY_DATA_DIR))
 }
 
+/// Generates a random hex string of `len` bytes using `getrandom`.
+fn random_hex(len: usize) -> std::io::Result<String> {
+    let mut buf = vec![0u8; len];
+    getrandom::getrandom(&mut buf).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
 /// Recursively copies `src` into `dst`, creating subdirectories as needed.
-/// Each file is first copied to a temporary name and then atomically renamed
-/// into place so an interrupted copy never leaves a partial final file.
-/// If the destination file already exists it is kept (not overwritten).
+/// Each file is first copied to an unpredictable temporary name and then
+/// atomically renamed into place so an interrupted copy never leaves a
+/// partial final file. If the destination file already exists it is kept
+/// (not overwritten).
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -120,15 +127,43 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_dir_recursive(&entry.path(), &dest_path)?;
         } else if file_type.is_file() {
             if !dest_path.exists() {
-                // Copy to a temporary name first, then atomically rename.
-                let tmp_path = dst.join(format!(
-                    ".migration-tmp-{}-{}",
-                    std::process::id(),
-                    entry.file_name().to_string_lossy()
-                ));
-                // Overwrite any stale temp file from a previous interrupted run.
-                fs::copy(entry.path(), &tmp_path)?;
-                fs::rename(&tmp_path, &dest_path)?;
+                // Generate an unpredictable temporary name.
+                let tmp_path = dst.join(format!(".migration-tmp-{}", random_hex(16)?));
+
+                // Create the temp file with create_new(true) to avoid collisions.
+                let mut src_file = fs::File::open(entry.path())?;
+                let mut tmp_file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+
+                // Copy contents via std::io::copy.
+                if let Err(e) = std::io::copy(&mut src_file, &mut tmp_file) {
+                    drop(tmp_file);
+                    fs::remove_file(&tmp_path).ok();
+                    return Err(e);
+                }
+
+                // Sync to ensure data is flushed to disk before rename.
+                if let Err(e) = tmp_file.sync_all() {
+                    drop(tmp_file);
+                    fs::remove_file(&tmp_path).ok();
+                    return Err(e);
+                }
+                drop(tmp_file);
+
+                // Preserve the source file's permissions.
+                let src_metadata = fs::metadata(entry.path())?;
+                if let Err(e) = fs::set_permissions(&tmp_path, src_metadata.permissions()) {
+                    fs::remove_file(&tmp_path).ok();
+                    return Err(e);
+                }
+
+                // Atomically rename into place.
+                if let Err(e) = fs::rename(&tmp_path, &dest_path) {
+                    fs::remove_file(&tmp_path).ok();
+                    return Err(e);
+                }
             }
         } else {
             return Err(std::io::Error::new(
@@ -294,6 +329,7 @@ mod tests {
         );
         fs::remove_dir_all(root).ok();
     }
+
     #[cfg(unix)]
     #[test]
     fn unsupported_symlink_prevents_deletion() {
