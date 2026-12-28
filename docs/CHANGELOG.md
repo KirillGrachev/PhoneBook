@@ -55,6 +55,9 @@ follows [Semantic Versioning](https://semver.org/).
   to prevent unbounded memory growth.
 - Blocking ConfigStore, SQLite and keyring work in the sync scheduler is moved
   off the async runtime.
+- AD synchronization defers encrypted-container writes and flushes once after
+  all organizations; direct writes and external refresh still persist
+  immediately.
 - Contact photo IPC payloads are capped at 2 MiB before base64 encoding.
 
 ### Fixed
