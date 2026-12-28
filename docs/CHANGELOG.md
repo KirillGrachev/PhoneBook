@@ -38,6 +38,9 @@ follows [Semantic Versioning](https://semver.org/).
   10 MiB, and log when certificate validation is disabled.
 - Database key material is shared through `Arc<Zeroizing<...>>`; clones no longer
   copy the bytes and the key is wiped when the last handle is dropped.
+- Configuration load/save wraps decrypted plaintext, serialized JSON and the
+  derived config key in `Zeroizing`; external phonebook path lists are capped at
+  100 entries and 4096 characters per path.
 
 ### Performance
 
