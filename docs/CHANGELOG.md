@@ -36,8 +36,9 @@ follows [Semantic Versioning](https://semver.org/).
   domain-separated SHA-256 context; legacy configs are migrated on load.
 - The MSI uninstaller validates product codes, no longer recursively removes
   the shared ProgramData directory, and parses credential targets safely.
-- Configuration exchanges write owner-only files on Unix, reject content above
-  10 MiB, and log when certificate validation is disabled.
+- Configuration exchange exports write to a same-directory temporary file,
+  set owner-only permissions on Unix, sync and atomically rename; content above
+  10 MiB is rejected and disabled certificate validation is logged.
 - Database key material is shared through `Arc<Zeroizing<...>>`; clones no longer
   copy the bytes and the key is wiped when the last handle is dropped.
 - Configuration load/save wraps decrypted plaintext, serialized JSON and the
