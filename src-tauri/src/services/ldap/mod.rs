@@ -16,13 +16,26 @@ mod parse;
 
 pub use model::{ConnectionTest, DirectoryCredentials, RawUser, USER_FILTER};
 
+/// Opaque LDAP filter for user selection. Only constructed via [`user_filter_since`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserFilter {
+    inner: String,
+}
+
+impl UserFilter {
+    pub fn as_str(&self) -> &str {
+        &self.inner
+    }
+}
+
 /// Filter for incremental selection: all live users whose
 /// `uSNChanged` greater than or equal to `since` (inclusive). `None` - full selection.
-pub fn user_filter_since(since: Option<i64>) -> String {
-    match since {
+pub fn user_filter_since(since: Option<i64>) -> UserFilter {
+    let inner = match since {
         Some(usn) => format!("(&{USER_FILTER}(uSNChanged>={usn}))"),
         None => USER_FILTER.to_string(),
-    }
+    };
+    UserFilter { inner }
 }
 
 use std::time::Instant;
@@ -65,7 +78,7 @@ fn check_limits(user_count: usize, photo_bytes: u64) -> Result<(), AppError> {
 /// for live sync events.
 pub async fn fetch_users<F>(
     credentials: DirectoryCredentials<'_>,
-    filter: &str,
+    filter: &UserFilter,
     mut progress: F,
 ) -> Result<Vec<RawUser>, AppError>
 where
@@ -87,59 +100,71 @@ where
         Box::new(PagedResults::new(PAGE_SIZE)),
     ];
 
-    // with_timeout moves into the internal Ldap clone of the search thread:
-    // each page is limited by a configurable operation timeout.
-    let mut stream = session
-        .ldap
-        .with_timeout(credentials.operation_timeout())
-        .streaming_search_with(adapters, base_dn, Scope::Subtree, filter, attributes)
-        .await
-        .map_err(|e| classify_error(&session.url, &e))?;
-
     let fetch_started = Instant::now();
-    let mut pages = 0usize;
-    let mut users = Vec::new();
-    let mut total_photo_bytes: u64 = 0;
-    loop {
-        let entry = stream
-            .next()
+
+    // Wrap all streaming work in an inner async block so we can always unbind.
+    let result: Result<Vec<RawUser>, AppError> = async {
+        let mut stream = session
+            .ldap
+            .with_timeout(credentials.operation_timeout())
+            .streaming_search_with(
+                adapters,
+                base_dn,
+                Scope::Subtree,
+                filter.as_str(),
+                attributes,
+            )
             .await
             .map_err(|e| classify_error(&session.url, &e))?;
-        let Some(entry) = entry else { break };
-        let user = map_entry(entry);
-        if let Some(ref photo) = user.photo {
-            total_photo_bytes += photo.len() as u64;
-        }
-        check_limits(users.len() + 1, total_photo_bytes)?;
-        users.push(user);
-        if users.len() % PAGE_SIZE as usize == 0 {
-            pages += 1;
-            debug!(
-                fetched = users.len(),
-                pages,
-                elapsed_ms = fetch_started.elapsed().as_millis() as u64,
-                "LDAP: страница получена"
-            );
-            progress(users.len());
-        }
-    }
 
-    let result = stream.finish().await;
-    // rc == 4 (sizeLimitExceeded) is not expected with paginated search,
-    // but it is not fatal either: we already received the data.
-    if result.rc != 0 && result.rc != 4 {
-        return Err(classify_search_result(&session.url, &result));
+        let mut pages = 0usize;
+        let mut users = Vec::new();
+        let mut total_photo_bytes: u64 = 0;
+        loop {
+            let entry = stream
+                .next()
+                .await
+                .map_err(|e| classify_error(&session.url, &e))?;
+            let Some(entry) = entry else { break };
+            let user = map_entry(entry);
+            if let Some(ref photo) = user.photo {
+                total_photo_bytes += photo.len() as u64;
+            }
+            check_limits(users.len() + 1, total_photo_bytes)?;
+            users.push(user);
+            if users.len() % PAGE_SIZE as usize == 0 {
+                pages += 1;
+                debug!(
+                    fetched = users.len(),
+                    pages,
+                    elapsed_ms = fetch_started.elapsed().as_millis() as u64,
+                    "LDAP: страница получена"
+                );
+                progress(users.len());
+            }
+        }
+
+        let finish_result = stream.finish().await;
+        // rc == 4 (sizeLimitExceeded) is not expected with paginated search,
+        // but it is not fatal either: we already received the data.
+        if finish_result.rc != 0 && finish_result.rc != 4 {
+            return Err(classify_search_result(&session.url, &finish_result));
+        }
+
+        info!(
+            count = users.len(),
+            pages,
+            elapsed_ms = fetch_started.elapsed().as_millis() as u64,
+            "LDAP: выборка пользователей завершена"
+        );
+        Ok(users)
     }
+    .await;
 
     let _ = session.ldap.unbind().await;
     // session.drop stops the driver and closes the socket deterministically.
-    info!(
-        count = users.len(),
-        pages,
-        elapsed_ms = fetch_started.elapsed().as_millis() as u64,
-        "LDAP: выборка пользователей завершена"
-    );
-    Ok(users)
+
+    result
 }
 
 /// Connection diagnostics: bind, rootDSE, sample employee selection.
@@ -166,8 +191,8 @@ pub async fn test_connection(
     if root_result.rc == 0 {
         for raw in root_entries {
             let entry = SearchEntry::construct(raw);
-            server_dns_name = attr_ci(&entry, "dnshostname");
-            default_naming_context = attr_ci(&entry, "defaultnamingcontext");
+            server_dns_name = attr_ci(&entry, "dnsHostName");
+            default_naming_context = attr_ci(&entry, "defaultNamingContext");
         }
     } else {
         debug!(rc = root_result.rc, "rootDSE недоступен (не критично)");
@@ -196,7 +221,7 @@ pub async fn test_connection(
         if result.rc == 0 || result.rc == 4 {
             for raw in entries {
                 let entry = SearchEntry::construct(raw);
-                if let Some(name) = attr_ci(&entry, "displayname") {
+                if let Some(name) = attr_ci(&entry, "displayName") {
                     sample_names.push(name);
                 }
             }
@@ -222,11 +247,12 @@ mod tests {
 
     #[test]
     fn builds_full_and_incremental_filters() {
-        assert_eq!(user_filter_since(None), USER_FILTER);
+        let full = user_filter_since(None);
+        assert_eq!(full.as_str(), USER_FILTER);
         let incremental = user_filter_since(Some(42));
-        assert!(incremental.contains("uSNChanged>=42"));
-        assert!(incremental.starts_with("(&"));
-        assert!(incremental.ends_with(')'));
+        assert!(incremental.as_str().contains("uSNChanged>=42"));
+        assert!(incremental.as_str().starts_with("(&"));
+        assert!(incremental.as_str().ends_with(')'));
     }
 
     #[test]
@@ -242,10 +268,11 @@ mod tests {
             connect_timeout_secs: 15,
             operation_timeout_secs: 30,
         };
+        let filter = user_filter_since(None);
         let result = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime")
-            .block_on(fetch_users(credentials, USER_FILTER, |_| {}));
+            .block_on(fetch_users(credentials, &filter, |_| {}));
         assert!(matches!(result, Err(AppError::Validation(_))));
     }
 
