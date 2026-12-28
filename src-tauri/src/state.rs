@@ -339,6 +339,12 @@ mod tests {
         fs::create_dir_all(&old).expect("old dir");
         fs::write(old.join("config.json"), b"{}").expect("config");
 
+        // The atomic rename fast path never inspects entries and succeeds on
+        // Linux even with a dangling symlink present, so pre-create the
+        // destination to force the copy path where unsupported types are
+        // rejected.
+        fs::create_dir_all(&new).expect("new dir");
+
         // Create a dangling symlink which is neither file nor directory.
         let link_path = old.join("dangling_link");
         std::os::unix::fs::symlink("/nonexistent/target", &link_path)
@@ -350,6 +356,8 @@ mod tests {
         // Old directory must still exist (not deleted).
         assert!(old.exists());
         assert!(link_path.symlink_metadata().is_ok());
+        // The unsupported entry must not be propagated to the new directory.
+        assert!(!new.join("dangling_link").exists());
 
         fs::remove_file(&link_path).ok();
         fs::remove_dir_all(root).ok();
