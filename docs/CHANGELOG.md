@@ -20,7 +20,9 @@ follows [Semantic Versioning](https://semver.org/).
 - LDAP URLs are now validated strictly: embedded credentials are rejected,
   and the host is parsed safely for IPv6 and userinfo edge cases.
 - Raw LDAP server and OS error text is kept out of user-facing messages and
-  written only to debug logs.
+  logs; diagnostics record only result codes, I/O kinds and text lengths.
+- LDAP user filters are now an opaque type constructed only from a numeric uSN,
+  and `fetch_users` always unbinds the session, including on failure paths.
 - Imported configuration cannot silently enable disabled TLS validation or
   automatic external phonebook reading; external paths are imported disabled
   and the user must enable them after review. Exchange files are also capped at
@@ -47,6 +49,7 @@ follows [Semantic Versioning](https://semver.org/).
   to prevent unbounded memory growth.
 - Blocking ConfigStore, SQLite and keyring work in the sync scheduler is moved
   off the async runtime.
+- Contact photo IPC payloads are capped at 2 MiB before base64 encoding.
 
 ### Fixed
 
