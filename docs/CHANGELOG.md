@@ -17,8 +17,9 @@ follows [Semantic Versioning](https://semver.org/).
   store and produced by key generation) are wrapped in `Zeroizing` and wiped
   when they leave scope. The key itself stays in memory for the app's lifetime
   because the SQLite connection needs it; this is a known limitation.
-- LDAP URLs are now validated strictly: embedded credentials are rejected,
-  and the host is parsed safely for IPv6 and userinfo edge cases.
+- LDAP URLs are now validated strictly: embedded credentials, query and fragment
+  are rejected, the host is parsed safely for IPv6, and validation errors never
+  echo the raw URL where a password could appear.
 - Raw LDAP server and OS error text is kept out of user-facing messages and
   logs; diagnostics record only result codes, I/O kinds and text lengths.
 - LDAP user filters are now an opaque type constructed only from a numeric uSN,
