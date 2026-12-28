@@ -271,7 +271,7 @@ impl Db {
     /// Serialize the database, encrypt it, and atomically write the container.
     /// Called after every cache change; for in-memory databases (tests)
     /// this is a no-op.
-    fn flush(&self) -> Result<(), AppError> {
+    pub(crate) fn flush(&self) -> Result<(), AppError> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };

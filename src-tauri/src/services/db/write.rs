@@ -14,56 +14,52 @@ impl Db {
     /// Fully replaces the AD source cache: upsert of received records,
     /// deletion of disappeared records, lookup cleanup, and `sync_meta` update -
     /// in one transaction.
+    ///
+    /// Retained for tests and single-org callers; the multi-org sync path
+    /// uses [`replace_org_users_deferred`] instead.
+    #[allow(dead_code)]
     pub fn replace_org_users(
         &self,
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        let mut conn = self.lock();
-        let now = unix_now();
-        let tx = conn.transaction()?;
-        {
-            let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
-            insert_users(&tx, source_id, users, now)?;
-            delete_vanished(&tx, source_id)?;
-            cleanup_orphans(&tx)?;
-            upsert_sync_meta(&tx, source_id, users.len(), max_usn(users), true)?;
-        }
-        tx.commit()?;
-        conn.execute_batch("PRAGMA optimize;")?;
-        self.invalidate_search_cache();
-        drop(conn);
-        // The cache changed — the container on disk must stay current.
-        self.flush()?;
-        Ok(users.len())
+        self.replace_org_users_impl(source_org, users, true)
+    }
+
+    /// Same as [`replace_org_users`] but skips persisting the in-memory SQLite
+    /// cache to the encrypted container. Intended for batch sync runs that
+    /// persist once at the end of a multi-organization cycle.
+    pub(crate) fn replace_org_users_deferred(
+        &self,
+        source_org: &str,
+        users: &[UserRecord],
+    ) -> Result<usize, AppError> {
+        self.replace_org_users_impl(source_org, users, false)
     }
 
     /// Applies the `uSNChanged` delta without removing disappeared records: deletions
     /// arrive only via a full selection (periodic or manual).
+    ///
+    /// Retained for tests and single-org callers; the multi-org sync path
+    /// uses [`merge_org_users_deferred`] instead.
+    #[allow(dead_code)]
     pub fn merge_org_users(
         &self,
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        let mut conn = self.lock();
-        let now = unix_now();
-        let tx = conn.transaction()?;
-        let total = {
-            let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
-            insert_users(&tx, source_id, users, now)?;
-            let total: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM users WHERE source_id = ?1",
-                [source_id],
-                |row| row.get(0),
-            )?;
-            upsert_sync_meta(&tx, source_id, total as usize, max_usn(users), false)?;
-            total as usize
-        };
-        tx.commit()?;
-        self.invalidate_search_cache();
-        drop(conn);
-        self.flush()?;
-        Ok(total)
+        self.merge_org_users_impl(source_org, users, true)
+    }
+
+    /// Same as [`merge_org_users`] but skips persisting the in-memory SQLite
+    /// cache to the encrypted container. Intended for batch sync runs that
+    /// persist once at the end of a multi-organization cycle.
+    pub(crate) fn merge_org_users_deferred(
+        &self,
+        source_org: &str,
+        users: &[UserRecord],
+    ) -> Result<usize, AppError> {
+        self.merge_org_users_impl(source_org, users, false)
     }
 
     /// Fully replaces the external phone file cache
@@ -195,6 +191,64 @@ impl Db {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    // ---- private helpers ----------------------------------------------------
+
+    fn replace_org_users_impl(
+        &self,
+        source_org: &str,
+        users: &[UserRecord],
+        flush: bool,
+    ) -> Result<usize, AppError> {
+        let mut conn = self.lock();
+        let now = unix_now();
+        let tx = conn.transaction()?;
+        {
+            let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
+            insert_users(&tx, source_id, users, now)?;
+            delete_vanished(&tx, source_id)?;
+            cleanup_orphans(&tx)?;
+            upsert_sync_meta(&tx, source_id, users.len(), max_usn(users), true)?;
+        }
+        tx.commit()?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        self.invalidate_search_cache();
+        drop(conn);
+        if flush {
+            // The cache changed — the container on disk must stay current.
+            self.flush()?;
+        }
+        Ok(users.len())
+    }
+
+    fn merge_org_users_impl(
+        &self,
+        source_org: &str,
+        users: &[UserRecord],
+        flush: bool,
+    ) -> Result<usize, AppError> {
+        let mut conn = self.lock();
+        let now = unix_now();
+        let tx = conn.transaction()?;
+        let total = {
+            let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
+            insert_users(&tx, source_id, users, now)?;
+            let total: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM users WHERE source_id = ?1",
+                [source_id],
+                |row| row.get(0),
+            )?;
+            upsert_sync_meta(&tx, source_id, total as usize, max_usn(users), false)?;
+            total as usize
+        };
+        tx.commit()?;
+        self.invalidate_search_cache();
+        drop(conn);
+        if flush {
+            self.flush()?;
+        }
+        Ok(total)
     }
 }
 

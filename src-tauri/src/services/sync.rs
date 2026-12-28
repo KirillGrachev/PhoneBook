@@ -272,6 +272,16 @@ impl SyncManager {
             spawn_refresh_external(state.db.clone(), config.clone()).await;
             self.mark_external_refreshed(&config.external_phonebook_paths);
         }
+
+        // Recoverable from AD; a single container flush after all organizations
+        // replaces per-org rewrites, eliminating redundant I/O.
+        let flush_db = state.db.clone();
+        match tokio::task::spawn_blocking(move || flush_db.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "flush кэша после синхронизации завершился ошибкой"),
+            Err(e) => warn!(error = %e, "flush кэша: ошибка spawn_blocking"),
+        }
+
         Ok(())
     }
 
@@ -396,9 +406,9 @@ impl SyncManager {
                 let write_name = name.clone();
                 let write_result = tokio::task::spawn_blocking(move || {
                     if needs_full {
-                        db_write.replace_org_users(&write_name, &user_records)
+                        db_write.replace_org_users_deferred(&write_name, &user_records)
                     } else {
-                        db_write.merge_org_users(&write_name, &user_records)
+                        db_write.merge_org_users_deferred(&write_name, &user_records)
                     }
                 })
                 .await;
