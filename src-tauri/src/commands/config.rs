@@ -52,21 +52,7 @@ fn write_owner_only_atomic(path: &std::path::Path, content: &[u8]) -> std::io::R
     use std::io::Write;
 
     let dir = path.parent().unwrap_or(std::path::Path::new("."));
-
-    let mut random_bytes = [0u8; 16];
-    getrandom::getrandom(&mut random_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
-
-    let tmp_path = dir.join(format!(
-        ".tmp_{}_{}.{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        random_bytes.iter().fold(0u32, |acc, &b| acc
-            .wrapping_mul(31)
-            .wrapping_add(u32::from(b))),
-    ));
+    let tmp_path = dir.join(temp_name()?);
 
     let result = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
@@ -92,6 +78,22 @@ fn write_owner_only_atomic(path: &std::path::Path, content: &[u8]) -> std::io::R
     }
 
     result
+}
+
+/// Temporary file name: process id plus a 128-bit CSPRNG suffix (32 hex chars).
+///
+/// The suffix must carry full entropy. A pid + timestamp + weak-hash name was
+/// guessable (a local attacker could pre-create it to sabotage writes) and could
+/// collide, which would fail the write under `create_new`. 128 random bits make
+/// both impossible; `create_new` still rejects any pre-existing file.
+fn temp_name() -> std::io::Result<String> {
+    let mut random_bytes = [0u8; 16];
+    getrandom::getrandom(&mut random_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let suffix: String = random_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!(".tmp_{}.{}", std::process::id(), suffix))
 }
 
 /// Configuration loading. Passwords are not returned - only the `hasPassword` flag.
@@ -445,6 +447,51 @@ mod tests {
 
             let written = std::fs::read(&path).unwrap();
             assert!(written.is_empty());
+        }
+
+        #[test]
+        fn temp_names_are_unique_and_have_full_entropy() {
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..10_000 {
+                let name = temp_name().unwrap();
+                let (_, suffix) = name.rsplit_once('.').expect("dotted name");
+                assert_eq!(suffix.len(), 32);
+                assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+                assert!(seen.insert(name.clone()), "temp name collision: {name}");
+            }
+        }
+
+        #[test]
+        fn concurrent_writers_to_same_target_leave_one_file() {
+            let dir = TestDir::new();
+            let path = dir.path().join("race.json");
+
+            let writers: Vec<std::thread::JoinHandle<std::io::Result<()>>> = (0..8)
+                .map(|writer_id| {
+                    let path = path.clone();
+                    std::thread::spawn(move || {
+                        let content = format!("writer-{writer_id}");
+                        write_owner_only_atomic(&path, content.as_bytes())
+                    })
+                })
+                .collect();
+
+            for handle in writers {
+                handle
+                    .join()
+                    .expect("writer thread panicked")
+                    .expect("write failed");
+            }
+
+            let entries: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].file_name().to_str().unwrap(), "race.json");
+
+            let written = std::fs::read(&path).unwrap();
+            assert!(written.starts_with(b"writer-"));
         }
 
         #[cfg(unix)]
