@@ -11,6 +11,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use getrandom::getrandom;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
@@ -89,11 +90,15 @@ impl ConfigStore {
             Err(error) => return Err(error.into()),
         };
         let plain = if crypto::is_encrypted(&bytes) {
-            match crypto::config_key(path).and_then(|key| crypto::decrypt(&bytes, &key)) {
+            match crypto::config_key(path)
+                .map(Zeroizing::new)
+                .and_then(|key| crypto::decrypt(&bytes, &key))
+            {
                 Ok(plain) => Zeroizing::new(plain),
                 Err(primary_err) => {
                     // Try legacy key for migration.
                     match crypto::legacy_config_key(path)
+                        .map(Zeroizing::new)
                         .and_then(|key| crypto::decrypt(&bytes, &key))
                     {
                         Ok(plain) => {
@@ -126,8 +131,8 @@ impl ConfigStore {
         };
         match serde_json::from_slice::<AppConfig>(&plain) {
             Ok(config) => Ok(config),
-            Err(e) => {
-                warn!(error = %e, "config.json повреждён, делаю резервную копию и использую значения по умолчанию");
+            Err(_) => {
+                warn!("config.json повреждён, делаю резервную копию и использую значения по умолчанию");
                 let backup = path.with_extension("json.corrupt");
                 let _ = fs::rename(path, &backup);
                 Ok(AppConfig::default())
@@ -210,6 +215,23 @@ impl ConfigStore {
         Ok(config)
     }
 
+    /// Temporary file name: process id plus a 128-bit CSPRNG suffix (32 hex chars).
+    ///
+    /// The suffix must carry full entropy. A predictable name is guessable: a
+    /// local attacker could pre-create or symlink it to sabotage the write.
+    /// 128 random bits make that impossible; `create_new` still rejects any
+    /// pre-existing file.
+    fn temp_name(path: &Path) -> Result<PathBuf, AppError> {
+        let mut random_bytes = [0u8; 16];
+        getrandom(&mut random_bytes)
+            .map_err(|e| AppError::Internal(format!("генерация имени временного файла: {e}")))?;
+        let suffix: String = random_bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(path.with_file_name(format!(".tmp_{}.{}", std::process::id(), suffix)))
+    }
+
     fn write_atomic(path: &Path, config: &AppConfig) -> Result<(), AppError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -226,14 +248,28 @@ impl ConfigStore {
         );
         let key = Zeroizing::new(crypto::config_key(path)?);
         let encrypted = crypto::encrypt(&json, &key)?;
-        let tmp = path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&encrypted)?;
-        // Sync the contents before rename: otherwise a power failure
-        // could yield an empty/partial config.json.
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
+        let tmp = Self::temp_name(path)?;
+        let result = (|| -> Result<(), AppError> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(&encrypted)?;
+            // Sync the contents before rename: otherwise a power failure
+            // could yield an empty/partial config.json.
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result?;
         info!("конфигурация сохранена");
         Ok(())
     }
