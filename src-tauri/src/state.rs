@@ -1,7 +1,7 @@
 //! Shared managed application state.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +16,15 @@ use crate::services::sync::SyncManager;
 /// The Tauri identifier (`com.kmaruda.phonebook`) must no longer be
 /// the visible folder name in `%APPDATA%`.
 const LEGACY_DATA_DIR: &str = "com.kmaruda.phonebook";
+
+/// Last component of a path for logs and user-facing errors. Full paths embed
+/// the user's drive letter and home directory name; only the folder name is
+/// meaningful in diagnostics and never identifies the account.
+fn dir_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unknown>".to_string())
+}
 
 /// State available to all commands via `State<'_, AppState>`.
 ///
@@ -68,24 +77,24 @@ fn migrate_legacy_app_data(app: &AppHandle, new_dir: &Path) -> Result<(), AppErr
     match migrate_legacy_dir(&old_dir, new_dir) {
         Ok(true) => {
             info!(
-                old = %old_dir.display(),
-                new = %new_dir.display(),
+                old = %dir_label(&old_dir),
+                new = %dir_label(new_dir),
                 "каталог данных приложения перенесён"
             );
-            cleanup_legacy_local_data(app);
+            cleanup_legacy_local_data(app, new_dir);
         }
         Ok(false) => {}
         Err(error) => {
             warn!(
-                old = %old_dir.display(),
-                new = %new_dir.display(),
+                old = %dir_label(&old_dir),
+                new = %dir_label(new_dir),
                 %error,
                 "не удалось перенести каталог данных"
             );
             return Err(AppError::Config(format!(
                 "не удалось перенести данные из {} в {}: {error}",
-                old_dir.display(),
-                new_dir.display()
+                dir_label(&old_dir),
+                dir_label(new_dir)
             )));
         }
     }
@@ -111,6 +120,23 @@ fn random_hex(len: usize) -> std::io::Result<String> {
     getrandom::getrandom(&mut buf).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
+
+/// Defense-in-depth guard for migration entries: `child` must be exactly one
+/// plain-name component deeper than `root`. Rejects `..`, `.`, absolute paths
+/// and anything that would escape the destination directory. Lexical check
+/// only, because the destination may not exist yet (no canonicalization).
+fn is_direct_child(root: &Path, child: &Path) -> bool {
+    let root_parts: Vec<Component> = root.components().collect();
+    let child_parts: Vec<Component> = child.components().collect();
+    if child_parts.len() != root_parts.len() + 1 {
+        return false;
+    }
+    if !child_parts[..root_parts.len()].iter().eq(root_parts.iter()) {
+        return false;
+    }
+    matches!(child_parts.last(), Some(Component::Normal(_)))
+}
+
 /// Recursively copies `src` into `dst`, creating subdirectories as needed.
 /// Each file is first copied to an unpredictable temporary name and then
 /// atomically renamed into place so an interrupted copy never leaves a
@@ -122,6 +148,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let dest_path = dst.join(entry.file_name());
+
+        // Entry names come from the filesystem and cannot contain separators,
+        // but the check makes the invariant explicit and blocks any crafted
+        // name (e.g. via a future caller) from escaping `dst`.
+        if !is_direct_child(dst, &dest_path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "entry name escapes the destination directory",
+            ));
+        }
 
         if file_type.is_dir() {
             copy_dir_recursive(&entry.path(), &dest_path)?;
@@ -159,18 +195,29 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
                     return Err(e);
                 }
 
-                // Atomically rename into place.
-                if let Err(e) = fs::rename(&tmp_path, &dest_path) {
-                    fs::remove_file(&tmp_path).ok();
-                    return Err(e);
+                // Atomically rename into place. If the destination appeared
+                // between the exists() check and this call (another app
+                // instance racing the migration), keep the existing file per
+                // the documented semantics instead of failing the run.
+                match fs::rename(&tmp_path, &dest_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        fs::remove_file(&tmp_path).ok();
+                    }
+                    Err(e) => {
+                        fs::remove_file(&tmp_path).ok();
+                        return Err(e);
+                    }
                 }
             }
         } else {
+            // Only the entry name: the error text can reach the user-facing
+            // AppError message, so the full source path must not be embedded.
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 format!(
                     "unsupported file type for {}: {:?}",
-                    entry.path().display(),
+                    entry.file_name().to_string_lossy(),
                     file_type
                 ),
             ));
@@ -179,25 +226,43 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Joins the legacy directory onto `base` and rejects targets that overlap
+/// with the active data directory. `LOCALAPPDATA` is environment-controlled,
+/// so a tampered value must not point the cleanup at live data.
+fn legacy_local_cleanup_target(base: &Path, config_dir: &Path) -> Option<PathBuf> {
+    let candidate = base.join(LEGACY_DATA_DIR);
+    if candidate == config_dir || config_dir.starts_with(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
 /// The old `%APPDATA%\com.kmaruda.phonebook` contains only the cache,
 /// WebView2 profile and logs. After the main data is transferred it can be removed,
 /// so the profile does not keep a second, no-longer-used folder.
-fn cleanup_legacy_local_data(app: &AppHandle) {
-    let old_dir = std::env::var_os("LOCALAPPDATA")
+fn cleanup_legacy_local_data(app: &AppHandle, config_dir: &Path) {
+    let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .or_else(|| app.path().local_data_dir().ok())
-        .map(|dir| dir.join(LEGACY_DATA_DIR));
-    let Some(old_dir) = old_dir else {
+        .or_else(|| app.path().local_data_dir().ok());
+    let Some(base) = base else {
+        return;
+    };
+    let Some(old_dir) = legacy_local_cleanup_target(&base, config_dir) else {
         return;
     };
     if !old_dir.is_dir() {
         return;
     }
     match fs::remove_dir_all(&old_dir) {
-        Ok(()) => info!(path = %old_dir.display(), "старый каталог локальных данных удалён"),
-        Err(error) => {
-            warn!(path = %old_dir.display(), %error, "не удалось удалить старый каталог локальных данных")
-        }
+        Ok(()) => info!(
+            path = %dir_label(&old_dir),
+            "старый каталог локальных данных удалён"
+        ),
+        Err(error) => warn!(
+            path = %dir_label(&old_dir),
+            %error,
+            "не удалось удалить старый каталог локальных данных"
+        ),
     }
 }
 
@@ -361,5 +426,27 @@ mod tests {
 
         fs::remove_file(&link_path).ok();
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn cleanup_target_is_normal_legacy_path() {
+        let base = PathBuf::from("/tmp/localdata");
+        let config_dir = PathBuf::from("/tmp/KMAruda PhoneBook");
+        let target = legacy_local_cleanup_target(&base, &config_dir);
+        assert_eq!(target, Some(base.join(LEGACY_DATA_DIR)));
+    }
+
+    #[test]
+    fn cleanup_target_rejects_exact_config_dir_overlap() {
+        let base = PathBuf::from("/tmp");
+        let config_dir = base.join(LEGACY_DATA_DIR);
+        assert_eq!(legacy_local_cleanup_target(&base, &config_dir), None);
+    }
+
+    #[test]
+    fn cleanup_target_rejects_config_dir_inside_candidate() {
+        let base = PathBuf::from("/tmp");
+        let config_dir = base.join(LEGACY_DATA_DIR).join("subdir");
+        assert_eq!(legacy_local_cleanup_target(&base, &config_dir), None);
     }
 }
