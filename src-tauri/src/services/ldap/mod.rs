@@ -28,11 +28,33 @@ impl UserFilter {
     }
 }
 
+/// LDAP filter metacharacters: `*`, `(`, `)`, `\`, NUL. A filter value
+/// containing any of them could alter the filter semantics, so values embedded
+/// into a filter must be checked before use.
+fn contains_filter_metachars(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| matches!(c, '*' | '(' | ')' | '\\' | '\0'))
+}
+
+/// Renders an `i64` for embedding into an LDAP filter value. Decimal `i64`
+/// rendering only produces ASCII digits and '-', so metacharacters cannot
+/// appear; the debug assertion enforces this invariant so a future change to
+/// the value type cannot silently introduce filter injection.
+fn usn_filter_value(usn: i64) -> String {
+    let rendered = usn.to_string();
+    debug_assert!(
+        !contains_filter_metachars(&rendered),
+        "USN value must not contain LDAP filter metacharacters"
+    );
+    rendered
+}
+
 /// Filter for incremental selection: all live users whose
 /// `uSNChanged` greater than or equal to `since` (inclusive). `None` - full selection.
 pub fn user_filter_since(since: Option<i64>) -> UserFilter {
     let inner = match since {
-        Some(usn) => format!("(&{USER_FILTER}(uSNChanged>={usn}))"),
+        Some(usn) => format!("(&{USER_FILTER}(uSNChanged>={}))", usn_filter_value(usn)),
         None => USER_FILTER.to_string(),
     };
     UserFilter { inner }
@@ -257,9 +279,41 @@ mod tests {
         let full = user_filter_since(None);
         assert_eq!(full.as_str(), USER_FILTER);
         let incremental = user_filter_since(Some(42));
-        assert!(incremental.as_str().contains("uSNChanged>=42"));
-        assert!(incremental.as_str().starts_with("(&"));
-        assert!(incremental.as_str().ends_with(')'));
+        // USER_FILTER is itself an `(&...)` group, so the incremental form nests
+        // it; nested `&` groups are valid LDAP and logically equivalent to a flat one.
+        assert_eq!(
+            incremental.as_str(),
+            "(&(&(objectCategory=person)(objectClass=user)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))(uSNChanged>=42))"
+        );
+    }
+
+    #[test]
+    fn detects_filter_metachars() {
+        assert!(contains_filter_metachars("*()\\\0"));
+        assert!(contains_filter_metachars("a*b"));
+        assert!(!contains_filter_metachars("42"));
+        assert!(!contains_filter_metachars("-9223372036854775808"));
+    }
+
+    #[test]
+    fn usn_values_never_carry_filter_metachars() {
+        for usn in [i64::MIN, -1, 0, 1, 42, i64::MAX] {
+            let value = usn_filter_value(usn);
+            assert!(
+                !contains_filter_metachars(&value),
+                "unsafe USN rendering: {value}"
+            );
+            let filter = user_filter_since(Some(usn));
+            let rendered = filter.as_str();
+            assert!(rendered.ends_with(&format!("(uSNChanged>={usn}))")));
+            assert_eq!(
+                rendered.chars().filter(|&c| c == '(').count(),
+                rendered.chars().filter(|&c| c == ')').count(),
+                "unbalanced parentheses for usn {usn}"
+            );
+        }
+        assert_eq!(usn_filter_value(i64::MIN), "-9223372036854775808");
+        assert_eq!(usn_filter_value(i64::MAX), "9223372036854775807");
     }
 
     #[test]
