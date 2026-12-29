@@ -8,7 +8,7 @@ use crate::error::AppError;
 
 use super::model::{AdDuplicateRecord, Employee, SearchPage, SearchParams};
 use super::schema::{EMPLOYEE_COLUMNS, LOOKUP_JOINS};
-use super::Db;
+use super::{Db, PHOTO_MAX_BYTES};
 
 /// Dynamic SQL parameter value.
 ///
@@ -533,18 +533,22 @@ impl Db {
     }
 
     /// Raw avatar bytes for a single contact (AD `thumbnailPhoto`).
-    /// `None` when the contact has no photo or does not exist; the frontend
-    /// then renders a letter avatar. Kept separate from [`Employee`] so search
-    /// pages never carry image payloads.
+    /// `None` when the contact has no photo, does not exist, or the stored
+    /// blob exceeds [`PHOTO_MAX_BYTES`]; the frontend then renders a letter
+    /// avatar. Kept separate from [`Employee`] so search pages never carry
+    /// image payloads.
+    ///
+    /// The read is bounded in SQL (`substr`): an oversized blob is rejected by
+    /// length without ever being fully allocated in Rust.
     pub fn get_photo(&self, id: &str) -> Result<Option<Vec<u8>>, AppError> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT photo FROM users WHERE object_guid = ?1",
-            [id],
+            "SELECT substr(photo, 1, ?2) FROM users WHERE object_guid = ?1",
+            rusqlite::params![id, (PHOTO_MAX_BYTES + 1) as i64],
             |row| row.get::<_, Option<Vec<u8>>>(0),
         )
         .optional()
-        .map(|row| row.flatten())
+        .map(|row| row.flatten().filter(|bytes| bytes.len() <= PHOTO_MAX_BYTES))
         .map_err(AppError::from)
     }
 

@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use tauri::State;
 
 use crate::error::AppError;
-use crate::services::db::{DuplicatesPreview, Employee, SearchPage, SearchParams};
+use crate::services::db::{DuplicatesPreview, Employee, SearchPage, SearchParams, PHOTO_MAX_BYTES};
 use crate::state::AppState;
 
 use super::run_blocking;
@@ -123,9 +123,6 @@ pub async fn get_contact_photo(
     })
     .await
 }
-
-/// Maximum allowed photo size (2 MiB). Photos exceeding this are not encoded.
-const PHOTO_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Encodes raw image bytes into a `data:` URL, returning `None` when the payload
 /// is empty, has an unknown MIME type, or exceeds [`PHOTO_MAX_BYTES`].

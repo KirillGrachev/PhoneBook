@@ -1943,3 +1943,32 @@ fn deferred_org_write_does_not_persist_until_flush() {
     encryption::wipe_database_files(&path).expect("clean");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn get_photo_oversized_blob_is_rejected() {
+    let db = Db::open_in_memory().expect("in-memory db");
+    let mut user = record("g1", "КМАруда", "Иванов Иван", "IT", "11");
+    user.photo = Some(vec![0xAB; PHOTO_MAX_BYTES + 1]);
+    db.replace_org_users("КМАруда", &[user]).expect("sync");
+    assert!(
+        db.get_photo("g1").expect("photo").is_none(),
+        "blob over the cap is not returned"
+    );
+}
+
+#[test]
+fn get_photo_blob_at_cap_is_returned() {
+    let db = Db::open_in_memory().expect("in-memory db");
+    let mut user = record("g1", "КМАруда", "Иванов Иван", "IT", "11");
+    user.photo = Some(vec![0xCD; PHOTO_MAX_BYTES]);
+    db.replace_org_users("КМАруда", &[user]).expect("sync");
+    let photo = db.get_photo("g1").expect("photo");
+    assert_eq!(photo.map(|bytes| bytes.len()), Some(PHOTO_MAX_BYTES));
+}
+
+#[test]
+fn get_photo_missing_or_null_returns_none() {
+    let db = sample_db();
+    assert!(db.get_photo("g1").expect("photo").is_none());
+    assert!(db.get_photo("no-such-guid").expect("photo").is_none());
+}

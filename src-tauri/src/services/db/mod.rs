@@ -78,6 +78,10 @@ pub use model::{AdDuplicateRecord, Employee, SearchPage, SearchParams, UserRecor
 /// time serialize on the shared `Mutex<Connection>`.
 const SEARCH_CACHE_LIMIT: usize = 64;
 
+/// Maximum avatar size served from the cache (2 MiB). Read queries bound the
+/// photo payload by this limit so an oversized blob is never fully allocated.
+pub const PHOTO_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Default)]
 struct SearchCache {
     entries: VecDeque<((u64, SearchParams), SearchPage)>,
