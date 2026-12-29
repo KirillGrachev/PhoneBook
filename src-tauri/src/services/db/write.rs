@@ -160,7 +160,7 @@ impl Db {
             "INSERT INTO sync_meta (source_id, last_sync_at, last_count, last_error)
              VALUES (?1, NULL, NULL, ?2)
              ON CONFLICT(source_id) DO UPDATE SET last_error = excluded.last_error",
-            rusqlite::params![source_id, message],
+            rusqlite::params![source_id, sanitize_sync_error(message)],
         )?;
         drop(conn);
         self.flush()?;
@@ -252,12 +252,17 @@ impl Db {
     }
 }
 
+const INSERT_CHUNK_SIZE: usize = 2000;
+
 /// Inserts source records together with search indexes (FTS and
 /// trigram). Records unchanged by `uSNChanged` are not rewritten:
 /// a full LDAP selection must not rebuild the whole FTS every time.
 ///
 /// Lookup values are resolved to ids once per unique value:
 /// thousands of employees in one department do not hammer the database.
+///
+/// Huge batches are processed in chunks: only the chunk's GUIDs go into
+/// the temp tables, so peak memory stays bounded regardless of batch size.
 fn insert_users(
     tx: &Transaction<'_>,
     source_id: i64,
@@ -266,31 +271,28 @@ fn insert_users(
 ) -> Result<(), AppError> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS seen_guids (object_guid TEXT PRIMARY KEY);
-         CREATE TEMP TABLE IF NOT EXISTS changed_guids (object_guid TEXT PRIMARY KEY);
-         DELETE FROM seen_guids;
-         DELETE FROM changed_guids;",
+         CREATE TEMP TABLE IF NOT EXISTS chunk_guids (object_guid TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS chunk_changed (object_guid TEXT PRIMARY KEY);
+         DELETE FROM seen_guids;",
     )?;
 
-    // Which records actually changed since the last sync. uSNChanged
-    // monotonic within the domain; on the first sync/for external
-    // files (None) we consider all records changed.
-    let existing: HashMap<String, Option<i64>> = {
-        let mut stmt =
-            tx.prepare("SELECT object_guid, usn_changed FROM users WHERE source_id = ?1")?;
-        let rows = stmt.query_map([source_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    let mut changed: HashSet<String> = HashSet::new();
-    for user in users {
-        let unchanged = match (existing.get(&user.object_guid), user.usn_changed) {
-            (Some(Some(previous)), Some(next)) => *previous == next,
-            _ => false,
-        };
-        if !unchanged {
-            changed.insert(user.object_guid.clone());
-        }
-    }
-
+    let mut insert_seen =
+        tx.prepare("INSERT OR IGNORE INTO seen_guids (object_guid) VALUES (?1)")?;
+    let mut insert_chunk_guid =
+        tx.prepare("INSERT OR IGNORE INTO chunk_guids (object_guid) VALUES (?1)")?;
+    let mut insert_chunk_changed =
+        tx.prepare("INSERT OR IGNORE INTO chunk_changed (object_guid) VALUES (?1)")?;
+    let mut select_existing = tx.prepare(
+        "SELECT u.object_guid, u.usn_changed FROM users u
+         JOIN chunk_guids c ON c.object_guid = u.object_guid
+         WHERE u.source_id = ?1",
+    )?;
+    let mut delete_chunk_fts = tx.prepare(
+        "DELETE FROM users_fts WHERE object_guid IN (SELECT object_guid FROM chunk_changed)",
+    )?;
+    let mut delete_chunk_substr = tx.prepare(
+        "DELETE FROM users_substr WHERE object_guid IN (SELECT object_guid FROM chunk_changed)",
+    )?;
     let mut insert_user = tx.prepare(
         "INSERT OR REPLACE INTO users (
             object_guid, source_id, org_id, department_id, location_id,
@@ -299,30 +301,6 @@ fn insert_users(
             ip_phone, phone_external, phone_mobile, pager, manager, manager_guid,
             usn_changed, updated_at, photo
          ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-    )?;
-    let mut insert_seen =
-        tx.prepare("INSERT OR IGNORE INTO seen_guids (object_guid) VALUES (?1)")?;
-    let mut insert_changed =
-        tx.prepare("INSERT OR IGNORE INTO changed_guids (object_guid) VALUES (?1)")?;
-    // object_guid in FTS5 tables is UNINDEXED: deleting by a single guid is
-    // a full index scan for every record (O(n^2) on a large sync).
-    // Collect the batch into seen_guids and changed records into changed_guids: indexes are
-    // fixed in one pass and only for records that actually changed.
-    for user in users {
-        insert_seen.execute(rusqlite::params![user.object_guid])?;
-        if changed.contains(user.object_guid.as_str()) {
-            insert_changed.execute(rusqlite::params![user.object_guid])?;
-        }
-    }
-    drop(insert_seen);
-    drop(insert_changed);
-    tx.execute(
-        "DELETE FROM users_fts WHERE object_guid IN (SELECT object_guid FROM changed_guids)",
-        [],
-    )?;
-    tx.execute(
-        "DELETE FROM users_substr WHERE object_guid IN (SELECT object_guid FROM changed_guids)",
-        [],
     )?;
     let mut insert_substr =
         tx.prepare("INSERT INTO users_substr (object_guid, hay, phones) VALUES (?1, ?2, ?3)")?;
@@ -335,55 +313,88 @@ fn insert_users(
     let mut department_cache = HashMap::new();
     let mut location_cache = HashMap::new();
 
-    for user in users {
-        if !changed.contains(user.object_guid.as_str()) {
-            continue;
+    for chunk in users.chunks(INSERT_CHUNK_SIZE) {
+        tx.execute("DELETE FROM chunk_guids", [])?;
+        tx.execute("DELETE FROM chunk_changed", [])?;
+        for user in chunk {
+            insert_seen.execute(rusqlite::params![user.object_guid])?;
+            insert_chunk_guid.execute(rusqlite::params![user.object_guid])?;
         }
-        let org_id = resolve_org(tx, &mut org_cache, user.company.as_deref())?;
-        let department_id = resolve_lookup(
-            tx,
-            &mut department_cache,
-            "departments",
-            user.department.as_deref(),
-        )?;
-        let location_id =
-            resolve_lookup(tx, &mut location_cache, "locations", user.office.as_deref())?;
 
-        insert_user.execute(rusqlite::params![
-            user.object_guid,
-            source_id,
-            org_id,
-            department_id,
-            location_id,
-            user.sam_account_name,
-            user.first_name,
-            user.last_name,
-            user.middle_name,
-            user.display_name,
-            user.sort_key,
-            user.title,
-            user.email,
-            user.ip_phone,
-            user.phone_external,
-            user.phone_mobile,
-            user.pager,
-            user.manager,
-            user.manager_guid,
-            user.usn_changed,
-            now,
-            user.photo,
-        ])?;
-        let (hay, phones) = substr_columns(user);
-        insert_substr.execute(rusqlite::params![user.object_guid, hay, phones])?;
-        insert_fts.execute(rusqlite::params![
-            user.object_guid,
-            user.display_name,
-            user.department,
-            user.company,
-            user.title,
-            user.email,
-            user.tokens,
-        ])?;
+        let existing: HashMap<String, Option<i64>> = {
+            let rows =
+                select_existing.query_map([source_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (guid, usn) = row?;
+                map.insert(guid, usn);
+            }
+            map
+        };
+        let mut changed: HashSet<&str> = HashSet::new();
+        for user in chunk {
+            let unchanged = match (existing.get(user.object_guid.as_str()), user.usn_changed) {
+                (Some(Some(previous)), Some(next)) => *previous == next,
+                _ => false,
+            };
+            if !unchanged {
+                changed.insert(user.object_guid.as_str());
+                insert_chunk_changed.execute(rusqlite::params![user.object_guid])?;
+            }
+        }
+        delete_chunk_fts.execute([])?;
+        delete_chunk_substr.execute([])?;
+
+        for user in chunk {
+            if !changed.contains(user.object_guid.as_str()) {
+                continue;
+            }
+            let org_id = resolve_org(tx, &mut org_cache, user.company.as_deref())?;
+            let department_id = resolve_lookup(
+                tx,
+                &mut department_cache,
+                "departments",
+                user.department.as_deref(),
+            )?;
+            let location_id =
+                resolve_lookup(tx, &mut location_cache, "locations", user.office.as_deref())?;
+
+            insert_user.execute(rusqlite::params![
+                user.object_guid,
+                source_id,
+                org_id,
+                department_id,
+                location_id,
+                user.sam_account_name,
+                user.first_name,
+                user.last_name,
+                user.middle_name,
+                user.display_name,
+                user.sort_key,
+                user.title,
+                user.email,
+                user.ip_phone,
+                user.phone_external,
+                user.phone_mobile,
+                user.pager,
+                user.manager,
+                user.manager_guid,
+                user.usn_changed,
+                now,
+                user.photo,
+            ])?;
+            let (hay, phones) = substr_columns(user);
+            insert_substr.execute(rusqlite::params![user.object_guid, hay, phones])?;
+            insert_fts.execute(rusqlite::params![
+                user.object_guid,
+                user.display_name,
+                user.department,
+                user.company,
+                user.title,
+                user.email,
+                user.tokens,
+            ])?;
+        }
     }
     Ok(())
 }
@@ -481,4 +492,56 @@ fn substr_columns(user: &UserRecord) -> (String, String) {
     .collect::<Vec<_>>()
     .join(" ");
     (hay, phones)
+}
+
+/// Maximum number of characters kept in `sync_meta.last_error`.
+const SYNC_ERROR_MAX_LEN: usize = 256;
+
+/// Sanitizes a sync error before it is stored in `sync_meta.last_error`.
+///
+/// The text is diagnostic only - the UI localizes errors via the error code -
+/// so it must not carry credentials. Tokens that contain `@` (e-mail addresses,
+/// principal names and similar identity strings) are replaced with a placeholder;
+/// every other token, separator and hostname is kept verbatim. Control characters
+/// are collapsed to a single space, and the result is truncated to
+/// [`SYNC_ERROR_MAX_LEN`] characters so a pathological message cannot bloat the
+/// database.
+fn sanitize_sync_error(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut token = String::new();
+    let mut has_email = false;
+
+    for ch in message.chars() {
+        let is_token_char = ch.is_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-' | '@');
+        if is_token_char {
+            if ch == '@' {
+                has_email = true;
+            }
+            token.push(ch);
+        } else {
+            if !token.is_empty() {
+                if has_email {
+                    out.push_str("[скрыто]");
+                } else {
+                    out.push_str(&token);
+                }
+                token.clear();
+                has_email = false;
+            }
+            out.push(if ch.is_control() { ' ' } else { ch });
+        }
+    }
+    if !token.is_empty() {
+        if has_email {
+            out.push_str("[скрыто]");
+        } else {
+            out.push_str(&token);
+        }
+    }
+
+    if out.chars().count() <= SYNC_ERROR_MAX_LEN {
+        return out;
+    }
+    let truncated: String = out.chars().take(SYNC_ERROR_MAX_LEN).collect();
+    format!("{truncated}…")
 }
