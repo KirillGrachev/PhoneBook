@@ -26,6 +26,8 @@ use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PRODUCT_NAME: &str = "KMAruda PhoneBook";
+const CREDENTIAL_TARGET_SUFFIX: &str = ".kmaruda-phonebook";
+const MAX_CREDENTIAL_TARGET_LEN: usize = 256;
 
 /// True when the executable was started by the MSI `UninstallString`.
 pub fn is_requested() -> bool {
@@ -50,9 +52,10 @@ pub fn run() -> ! {
 
     if delete_data {
         if let Err(error) = delete_app_data() {
-            show_error(&format!(
-                "Не удалось удалить данные приложения:\n{error}\n\nУдаление отменено."
-            ));
+            // Raw paths and OS error details stay in the log; the dialog shows a
+            // generic message only.
+            eprintln!("uninstaller: app data deletion failed: {error}");
+            show_error("Не удалось удалить данные приложения.\nУдаление отменено.");
             std::process::exit(1);
         }
     }
@@ -238,42 +241,55 @@ fn app_data_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Remove `path` with retries for transient locks. A missing directory is not an
+/// error: `remove_dir_all` reports `NotFound`, which means cleanup already
+/// succeeded. Skipping a preliminary `exists()` check avoids the TOCTOU race.
 fn remove_dir_with_retries(path: &Path, errors: &mut Vec<String>) {
-    if !path.exists() {
-        return;
-    }
     let mut last_error = None;
-    for _ in 0..3 {
+    for attempt in 0..3 {
         match std::fs::remove_dir_all(path) {
-            Ok(()) => {}
-            Err(e) => last_error = Some(e),
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                }
+            }
         }
-        if !path.exists() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(700));
     }
-    if path.exists() {
-        let detail = match last_error {
-            Some(ref e) => format!(": {e}"),
-            None => String::new(),
-        };
-        errors.push(format!("не удалось удалить {}{}", path.display(), detail));
+    if let Some(error) = last_error {
+        errors.push(format!("не удалось удалить {}: {error}", path.display()));
     }
+}
+
+/// Credential targets are passed to `cmdkey /delete:{target}` as a single
+/// argument (no shell involved), but cmdkey still parses the argument string
+/// itself. Restricting names to a conservative charset and rejecting
+/// option-like prefixes prevents a crafted credential entry from being
+/// interpreted as extra options or arguments.
+fn is_valid_credential_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= MAX_CREDENTIAL_TARGET_LEN
+        && target.ends_with(CREDENTIAL_TARGET_SUFFIX)
+        && !target.starts_with('-')
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 /// Extract credential targets from `cmdkey /list` output.
 ///
 /// Each line that contains the internal prefix `target=` is parsed by locating
-/// that prefix and taking everything after it as the target name. This preserves
-/// spaces and '=' characters inside the target name. Only targets ending in
-/// `.kmaruda-phonebook` are kept.
+/// that prefix and taking everything after it as the target name. Only names
+/// passing `is_valid_credential_target` are kept, so crafted entries cannot
+/// inject option-like or whitespace-containing strings into `cmdkey /delete`.
 fn parse_cmdkey_targets(output: &str) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
     for line in output.lines() {
         if let Some(pos) = line.find("target=") {
             let target = &line[pos + 7..];
-            if target.ends_with(".kmaruda-phonebook") {
+            if is_valid_credential_target(target) {
                 targets.insert(target.to_string());
             }
         }
@@ -518,19 +534,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_cmdkey_targets_with_spaces() {
-        let output = "Target: LegacyGeneric: target=my credential with spaces.kmaruda-phonebook\n";
+    fn parse_cmdkey_targets_rejects_whitespace() {
+        let output = "Target: LegacyGeneric: target=my credential.kmaruda-phonebook\n";
         let targets = parse_cmdkey_targets(output);
-        assert_eq!(targets.len(), 1);
-        assert!(targets.contains("my credential with spaces.kmaruda-phonebook"));
+        assert!(targets.is_empty());
     }
 
     #[test]
-    fn parse_cmdkey_targets_with_equals() {
-        let output = "Target: LegacyGeneric: target=foo=bar.kmaruda-phonebook\n";
+    fn parse_cmdkey_targets_rejects_equals_and_shell_chars() {
+        let output = "Target: LegacyGeneric: target=foo=bar.kmaruda-phonebook\n\
+                      Target: LegacyGeneric: target=a|b.kmaruda-phonebook\n\
+                      Target: LegacyGeneric: target=a&b.kmaruda-phonebook\n";
+        let targets = parse_cmdkey_targets(output);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn parse_cmdkey_targets_rejects_option_like_names() {
+        let output = "Target: LegacyGeneric: target=-x.kmaruda-phonebook\n\
+                      Target: LegacyGeneric: target=/x.kmaruda-phonebook\n";
+        let targets = parse_cmdkey_targets(output);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn parse_cmdkey_targets_accepts_safe_names() {
+        let output = "Target: LegacyGeneric: target=db-key-backup_2.kmaruda-phonebook\n";
         let targets = parse_cmdkey_targets(output);
         assert_eq!(targets.len(), 1);
-        assert!(targets.contains("foo=bar.kmaruda-phonebook"));
+        assert!(targets.contains("db-key-backup_2.kmaruda-phonebook"));
     }
 
     #[test]
@@ -539,5 +571,84 @@ mod tests {
                       Target: WindowsCredential: target=other-app-key.otherapp\n";
         let targets = parse_cmdkey_targets(output);
         assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn valid_credential_target_names() {
+        assert!(is_valid_credential_target("db-key.kmaruda-phonebook"));
+        assert!(is_valid_credential_target(
+            "db-key-backup.kmaruda-phonebook"
+        ));
+        assert!(is_valid_credential_target("a_b.c-d.kmaruda-phonebook"));
+    }
+
+    #[test]
+    fn invalid_credential_target_wrong_suffix() {
+        assert!(!is_valid_credential_target("db-key.other-app"));
+    }
+
+    #[test]
+    fn invalid_credential_target_empty() {
+        assert!(!is_valid_credential_target(""));
+    }
+
+    #[test]
+    fn invalid_credential_target_whitespace_and_control() {
+        assert!(!is_valid_credential_target(
+            "my credential.kmaruda-phonebook"
+        ));
+        assert!(!is_valid_credential_target("bad\nname.kmaruda-phonebook"));
+        assert!(!is_valid_credential_target("bad\0name.kmaruda-phonebook"));
+        assert!(!is_valid_credential_target("bad\tname.kmaruda-phonebook"));
+    }
+
+    #[test]
+    fn invalid_credential_target_shell_chars() {
+        assert!(!is_valid_credential_target("a&b.kmaruda-phonebook"));
+        assert!(!is_valid_credential_target("a|b.kmaruda-phonebook"));
+        assert!(!is_valid_credential_target("a>b.kmaruda-phonebook"));
+        assert!(!is_valid_credential_target("a`b.kmaruda-phonebook"));
+        assert!(!is_valid_credential_target("a$b.kmaruda-phonebook"));
+    }
+
+    #[test]
+    fn invalid_credential_target_option_like() {
+        assert!(!is_valid_credential_target("-x.kmaruda-phonebook"));
+    }
+
+    #[test]
+    fn invalid_credential_target_too_long() {
+        let name = "a".repeat(300);
+        assert!(!is_valid_credential_target(&format!(
+            "{name}.kmaruda-phonebook"
+        )));
+    }
+
+    #[test]
+    fn remove_dir_with_retries_removes_existing_directory() {
+        let dir = std::env::temp_dir().join(format!("kmpb-uninstall-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file.txt"), b"data").unwrap();
+
+        let mut errors = Vec::new();
+        remove_dir_with_retries(&dir, &mut errors);
+
+        assert!(errors.is_empty());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_dir_with_retries_missing_path_is_silent() {
+        let dir = std::env::temp_dir().join(format!(
+            "kmpb-uninstall-test-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut errors = Vec::new();
+        remove_dir_with_retries(&dir, &mut errors);
+
+        assert!(errors.is_empty());
     }
 }
