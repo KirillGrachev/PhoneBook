@@ -35,7 +35,7 @@ impl Db {
             let json = encode_saved_ids(ids)?;
             return self.search_saved(&search, &json, ids.len());
         }
-        // requestId cancels stale work; it does not describe the result.
+        // Legacy requestId is not part of the result identity.
         let mut cache_params = search.clone();
         cache_params.request_id = None;
         let cache_key = (self.search_generation.load(Ordering::SeqCst), cache_params);

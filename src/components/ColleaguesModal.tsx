@@ -55,7 +55,7 @@ export function ColleaguesModal({ isOpen, onClose, mode, value, organization, on
 
   const { data: page, isLoading } = useQuery({
     queryKey: ['contacts', 'colleagues', mode, value, organization, testMode],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       getContactsService().search({
         activeTab: 'global',
         department: mode === 'department' ? (value ?? undefined) : undefined,
@@ -63,6 +63,7 @@ export function ColleaguesModal({ isOpen, onClose, mode, value, organization, on
         office: mode === 'office' ? (value ?? undefined) : undefined,
         organization,
         limit: DEPARTMENT_LIMIT,
+        signal,
       }),
     enabled: isOpen && Boolean(value),
     staleTime: 60_000,

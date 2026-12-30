@@ -162,8 +162,7 @@ pub struct SearchParams {
     /// Offset of a result portion (paginated catalog list loading).
     #[serde(default)]
     pub offset: Option<u32>,
-    /// Monotonic search request number: stale requests that have not yet
-    /// that reached the DB are discarded.
+    /// Legacy client request number. Ignored for search and cache identity.
     #[serde(default)]
     pub request_id: Option<u64>,
 }

@@ -1,5 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
+import { toast } from 'sonner';
+import type { ContactsPage } from '@/services/ContactsService';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -144,5 +146,44 @@ describe('saved-contact set reuse', () => {
     expect(result.current.contacts.every((contact) => contact.id === savedIds[1000])).toBe(true);
     await waitFor(() => expect(result.current.contacts).toHaveLength(1));
     expect(result.current.contacts[0].id).toBe(savedIds[1000]);
+  });
+});
+
+describe('independent directory searches', () => {
+  it('cancels the superseded observer without storing or retrying its late result', async () => {
+    useAppStore.setState({ testMode: true });
+    let resolveOld!: (page: ContactsPage) => void;
+    const old = new Promise<ContactsPage>((resolve) => {
+      resolveOld = resolve;
+    });
+    const newest = { contacts: [{ id: 'new', fullName: 'New Result' }], total: 1 };
+    const search = vi
+      .spyOn(MockContactsService.prototype, 'search')
+      .mockImplementation(({ search }) => (search === 'old' ? old : Promise.resolve(newest)));
+    const errorToast = vi.spyOn(toast, 'error');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result, rerender } = renderHook(({ term }) => useContactsList('global', term, null, []), {
+      wrapper,
+      initialProps: { term: 'old' },
+    });
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+    const signal = search.mock.calls[0][0].signal;
+    expect(signal?.aborted).toBe(false);
+    const oldKey = client.getQueryCache().findAll({ queryKey: ['contacts', 'search'] })[0].queryKey;
+    rerender({ term: 'new' });
+    await waitFor(() => expect(result.current.contacts).toEqual(newest.contacts));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => {
+      resolveOld({ contacts: [{ id: 'old', fullName: 'Old Result' }], total: 1 });
+      await old;
+    });
+    expect(client.getQueryData(oldKey)).toBeUndefined();
+    expect(result.current.contacts).toEqual(newest.contacts);
+    expect(result.current.isError).toBe(false);
+    expect(errorToast).not.toHaveBeenCalled();
+    expect(search).toHaveBeenCalledTimes(2);
   });
 });

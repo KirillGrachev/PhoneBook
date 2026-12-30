@@ -132,7 +132,7 @@ export function useContactsList(
         savedIds: savedKey,
         limit: CONTACTS_PAGE_SIZE,
         offset: typeof cursor === 'number' ? cursor : cursor.offset,
-        signal: localFuzzy && !fuzzyFavorites ? context.signal : undefined,
+        signal: context.signal,
         hideEmpty: hideEmptyContacts,
       });
       if (typeof cursor !== 'number' && cursor.generation !== page.directoryGeneration) {

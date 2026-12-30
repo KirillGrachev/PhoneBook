@@ -1,18 +1,11 @@
 import { contactsApi } from '@/api/directory';
 import { resolveEnterpriseOrgs } from '@/lib/orgGroups';
-import type { EmployeeDto, SearchParamsDto } from '@/api/contracts';
+import type { EmployeeDto, SearchPageDto, SearchParamsDto } from '@/api/contracts';
 import type { Contact } from '@/types';
 import { useAppStore } from '@/store/useAppStore';
 
 import { favoriteResultsChanged, normalizeSavedIds, searchFavoriteSet } from './favoriteContacts';
 import type { ContactsPage, ContactsQuery, ContactsService } from './ContactsService';
-
-/** Monotonic request id: the backend discards stale searches. */
-let nextSearchRequestId = 0;
-function nextRequestId(): number {
-  nextSearchRequestId += 1;
-  return nextSearchRequestId;
-}
 
 /** Employee (backend DTO) → Contact (UI model). */
 export function mapEmployeeToContact(employee: EmployeeDto): Contact {
@@ -50,6 +43,7 @@ export function mapEmployeeToContact(employee: EmployeeDto): Contact {
  */
 export class TauriContactsService implements ContactsService {
   async search(query: ContactsQuery): Promise<ContactsPage> {
+    query.signal?.throwIfAborted();
     if (query.activeTab === 'local') {
       const savedIds = query.savedIds ?? [];
       if (savedIds.length === 0) return { contacts: [], total: 0 };
@@ -60,7 +54,7 @@ export class TauriContactsService implements ContactsService {
       if (text) {
         // Normalize the unchanged IDs once per streaming scan, not per page.
         return searchFavoriteSet(
-          (ids, hideEmpty, offset, limit) => this.fetchSavedPage(ids, hideEmpty, offset, limit),
+          (ids, hideEmpty, offset, limit) => this.fetchSavedPage(ids, hideEmpty, offset, limit, query.signal),
           savedIds,
           hideEmpty,
           text,
@@ -69,14 +63,13 @@ export class TauriContactsService implements ContactsService {
           query.signal,
         );
       }
-      return this.fetchSavedPage(normalizeSavedIds(savedIds), hideEmpty, offset, limit);
+      return this.fetchSavedPage(normalizeSavedIds(savedIds), hideEmpty, offset, limit, query.signal);
     }
 
     const params: SearchParamsDto = {
       limit: query.limit && query.limit > 0 ? query.limit : 300,
       offset: query.offset ?? 0,
       hideEmpty: query.hideEmpty ?? true,
-      requestId: nextRequestId(),
     };
 
     if (query.activeTab === 'kmaruda') {
@@ -109,7 +102,8 @@ export class TauriContactsService implements ContactsService {
       params.query = query.search.trim();
     }
 
-    const page = await contactsApi.search(params);
+    const page = await this.fetchPage(params, query.signal);
+    query.signal?.throwIfAborted();
     return { contacts: page.items.map(mapEmployeeToContact), total: page.total };
   }
 
@@ -119,16 +113,29 @@ export class TauriContactsService implements ContactsService {
     hideEmpty: boolean,
     offset: number,
     limit: number,
+    signal?: AbortSignal,
   ): Promise<ContactsPage> {
-    // Exact selections already have a stable SQL page and count. Do not use
-    // a global stale-search id: a different query must not replace this page.
-    const page = await contactsApi.search({ ids, limit, offset, hideEmpty });
+    const page = await this.fetchPage({ ids, limit, offset, hideEmpty }, signal);
+    signal?.throwIfAborted();
     if (!page.directoryGeneration) throw favoriteResultsChanged();
     return {
       contacts: page.items.map(mapEmployeeToContact),
       total: page.total,
       directoryGeneration: page.directoryGeneration,
     };
+  }
+
+  /** Tauri invoke cannot abort native SQL; discard canceled replies before mapping. */
+  private async fetchPage(params: SearchParamsDto, signal?: AbortSignal): Promise<SearchPageDto> {
+    signal?.throwIfAborted();
+    try {
+      const page = await contactsApi.search(params);
+      signal?.throwIfAborted();
+      return page;
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
   }
 
   async getById(id: string): Promise<Contact> {

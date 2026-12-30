@@ -6,12 +6,12 @@
 //! (background sync holds it in a large transaction) would freeze
 //! the whole UI. An async command hands the wait to the runtime; the window stays alive.
 
-use std::sync::atomic::Ordering;
-
 use tauri::State;
 
 use crate::error::AppError;
-use crate::services::db::{DuplicatesPreview, Employee, SearchPage, SearchParams, PHOTO_MAX_BYTES};
+use crate::services::db::{
+    Db, DuplicatesPreview, Employee, SearchPage, SearchParams, PHOTO_MAX_BYTES,
+};
 use crate::state::AppState;
 
 use super::run_blocking;
@@ -41,8 +41,13 @@ use super::run_blocking;
 #[tauri::command]
 pub async fn search_contacts(
     state: State<'_, AppState>,
-    mut params: SearchParams,
+    params: SearchParams,
 ) -> Result<SearchPage, AppError> {
+    let db = state.db.clone();
+    run_blocking(move || search_directory(&db, params)).await
+}
+
+fn search_directory(db: &Db, mut params: SearchParams) -> Result<SearchPage, AppError> {
     // The IPC boundary does not trust the request size: without a clamp a single call could
     // request the whole catalog, a giant offset, or tens of thousands of ids.
     params.limit = Some(params.limit.unwrap_or(300).clamp(1, 1_000));
@@ -53,48 +58,9 @@ pub async fn search_contacts(
         }
     }
 
-    let db = state.db.clone();
-    let latest = state.search_latest.clone();
-    let cache = state.search_cache.clone();
-    // Exact saved pages must never return another query's cached result.
-    let request_id = if params.ids.is_some() {
-        None
-    } else {
-        params.request_id
-    };
-    if let Some(id) = request_id {
-        latest.fetch_max(id, Ordering::SeqCst);
-    }
-
-    run_blocking(move || {
-        // While the request waited for the DB mutex, the user might have typed the next one.
-        // We do not run stale work: we return the last ready page.
-        if let Some(id) = request_id {
-            if id < latest.load(Ordering::SeqCst) {
-                if let Ok(guard) = cache.lock() {
-                    if let Some((_, page)) = guard.as_ref() {
-                        return Ok(page.clone());
-                    }
-                }
-                return Ok(SearchPage {
-                    items: Vec::new(),
-                    total: 0,
-                    directory_generation: None,
-                });
-            }
-        }
-
-        let page = db.search(params)?;
-        if let Some(id) = request_id {
-            if id >= latest.load(Ordering::SeqCst) {
-                if let Ok(mut guard) = cache.lock() {
-                    *guard = Some((id, page.clone()));
-                }
-            }
-        }
-        Ok(page)
-    })
-    .await
+    // A caller can reload or run an independent search concurrently. Its old
+    // sequence number cannot identify another caller's result.
+    db.search(params)
 }
 
 /// Contact card by GUID.
@@ -183,6 +149,147 @@ pub async fn deduplicate_contacts(state: State<'_, AppState>) -> Result<usize, A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn demo_record(
+        id: &str,
+        name: &str,
+        org: &str,
+        department: &str,
+    ) -> crate::services::db::UserRecord {
+        crate::services::db::UserRecord {
+            object_guid: id.into(),
+            sam_account_name: Some(id.into()),
+            first_name: None,
+            last_name: None,
+            middle_name: None,
+            display_name: name.into(),
+            sort_key: crate::services::tokens::sort_key(name),
+            title: Some("Demo Role".into()),
+            department: Some(department.into()),
+            company: Some(org.into()),
+            office: Some("Demo Office".into()),
+            email: Some(format!("{id}@example.invalid")),
+            ip_phone: None,
+            phone_external: None,
+            phone_mobile: None,
+            manager: None,
+            manager_guid: None,
+            pager: None,
+            usn_changed: None,
+            tokens: crate::services::tokens::initials_tokens(name).join(" "),
+            photo: None,
+        }
+    }
+
+    #[test]
+    fn search_results_never_depend_on_legacy_request_sequence() {
+        let db = Db::open_in_memory().unwrap();
+        db.replace_org_users(
+            "Demo Alpha",
+            &[demo_record(
+                "alpha",
+                "Alpha Person",
+                "Demo Alpha",
+                "Support",
+            )],
+        )
+        .unwrap();
+        db.replace_org_users(
+            "Demo Beta",
+            &[demo_record("beta", "Beta Person", "Demo Beta", "Research")],
+        )
+        .unwrap();
+
+        let assert_page = |params, expected| {
+            let page = search_directory(&db, params).unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(page.items[0].object_guid, expected);
+        };
+        assert_page(
+            SearchParams {
+                query: Some("Alpha".into()),
+                request_id: Some(u64::MAX),
+                ..Default::default()
+            },
+            "alpha",
+        );
+        // Webview reload resets the old JS counter. This independent filter still works.
+        assert_page(
+            SearchParams {
+                organization: Some("Demo Beta".into()),
+                department: Some("Research".into()),
+                request_id: Some(1),
+                ..Default::default()
+            },
+            "beta",
+        );
+        // A missing manager is not the last successful page.
+        let page = search_directory(
+            &db,
+            SearchParams {
+                query: Some("Missing Person".into()),
+                request_id: Some(2),
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.total, 0);
+        assert!(page.items.is_empty());
+        // Same query and same filters still use the exact DB cache across IDs.
+        assert_page(
+            SearchParams {
+                query: Some("Alpha".into()),
+                request_id: Some(0),
+                ..Default::default()
+            },
+            "alpha",
+        );
+    }
+
+    #[test]
+    fn later_scope_completion_does_not_replace_an_earlier_request() {
+        let db = Db::open_in_memory().unwrap();
+        db.replace_org_users(
+            "Demo",
+            &[
+                demo_record("alpha", "Alpha Person", "Demo", "Support"),
+                demo_record("beta", "Beta Person", "Demo", "Research"),
+            ],
+        )
+        .unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let old_db = db.clone();
+        let old = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            proceed.recv().unwrap();
+            search_directory(
+                &old_db,
+                SearchParams {
+                    query: Some("Alpha".into()),
+                    request_id: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        });
+        waiting.recv().unwrap();
+        let newer = search_directory(
+            &db,
+            SearchParams {
+                department: Some("Research".into()),
+                request_id: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        release.send(()).unwrap();
+        let earlier = old.join().unwrap();
+        assert_eq!(newer.items[0].object_guid, "beta");
+        assert_eq!(earlier.items[0].object_guid, "alpha");
+        assert_eq!(earlier.total, 1);
+    }
 
     #[test]
     fn encode_contact_photo_empty_returns_none() {

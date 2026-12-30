@@ -3,15 +3,13 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 use tauri::{AppHandle, Manager};
 use tracing::{info, warn};
 
 use crate::error::AppError;
-use crate::services::db::{Db, SearchPage};
+use crate::services::db::Db;
 use crate::services::sync::SyncManager;
 
 /// Name of the data directory used by versions before 0.2.19.
@@ -38,11 +36,6 @@ pub struct AppState {
     pub config_dir: PathBuf,
     pub db: Db,
     pub sync: SyncManager,
-    /// Last requested search: old requests still queued
-    /// behind the DB mutex, must not run.
-    pub search_latest: Arc<AtomicU64>,
-    /// The last completed page - the response for a stale request.
-    pub search_cache: Arc<Mutex<Option<(u64, SearchPage)>>>,
 }
 
 impl AppState {
@@ -62,8 +55,6 @@ impl AppState {
             config_dir,
             db,
             sync: SyncManager::new(),
-            search_latest: Arc::new(AtomicU64::new(0)),
-            search_cache: Arc::new(Mutex::new(None)),
         })
     }
 }

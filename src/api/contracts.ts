@@ -217,7 +217,7 @@ export interface SearchParamsDto {
   /** The result batch offset (paginated list loading). */
   offset?: number | null;
   hideEmpty?: boolean | null;
-  /** Monotonic request number: the backend discards stale ones. */
+  /** @deprecated Legacy request number; the backend ignores it. */
   requestId?: number | null;
 }
 
