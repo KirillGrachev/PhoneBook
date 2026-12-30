@@ -52,20 +52,16 @@ pub async fn search_contacts(
             *query = query.chars().take(512).collect();
         }
     }
-    if let Some(ids) = params.ids.as_mut() {
-        if ids.is_empty() {
-            return Ok(SearchPage {
-                items: Vec::new(),
-                total: 0,
-            });
-        }
-        ids.truncate(5_000);
-    }
 
     let db = state.db.clone();
     let latest = state.search_latest.clone();
     let cache = state.search_cache.clone();
-    let request_id = params.request_id;
+    // Exact saved pages must never return another query's cached result.
+    let request_id = if params.ids.is_some() {
+        None
+    } else {
+        params.request_id
+    };
     if let Some(id) = request_id {
         latest.fetch_max(id, Ordering::SeqCst);
     }
@@ -83,6 +79,7 @@ pub async fn search_contacts(
                 return Ok(SearchPage {
                     items: Vec::new(),
                     total: 0,
+                    directory_generation: None,
                 });
             }
         }

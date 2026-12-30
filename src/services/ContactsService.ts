@@ -26,6 +26,8 @@ export interface ContactsQuery {
   offset?: number;
   /** Hide accounts without email and phones. */
   hideEmpty?: boolean;
+  /** Cancels additional page fetches in a large local favorite scan. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -44,6 +46,8 @@ export interface ContactsQuery {
 export interface ContactsPage {
   contacts: Contact[];
   total: number;
+  /** Snapshot version for exact saved-contact pages. */
+  directoryGeneration?: string | null;
 }
 
 /** The contact service contract: mock and production implementations. */

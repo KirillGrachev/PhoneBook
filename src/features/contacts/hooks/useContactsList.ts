@@ -1,16 +1,19 @@
 import { useEffect, useMemo } from 'react';
-import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useTranslation } from 'react-i18next';
 
 import { translateBackendError } from '@/lib/errors';
 import { isPhoneQuery } from '@/lib/searchQuery';
 import { getContactsService } from '@/services/ContactsService';
+import { ContactSearchEngine } from '@/services/ContactSearchEngine';
+import { favoriteResultsChanged, loadFavoriteSet, MAX_CACHED_SAVED_CONTACTS } from '@/services/favoriteContacts';
 import { useAppStore } from '@/store/useAppStore';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import type { TabType, Contact } from '@/types';
 
 const SEARCH_DEBOUNCE_MS = 250;
+const localSearch = new ContactSearchEngine();
 /** The result batch size: the list loads while scrolling, not all at once. */
 export const CONTACTS_PAGE_SIZE = 300;
 
@@ -69,7 +72,7 @@ export function useContactsList(
 
   // Stable key for starred contacts: rerender only when the set actually changes.
   const savedKey = useMemo(
-    () => (activeTab === 'local' ? [...savedContactIds].sort().join('|') : ''),
+    () => (activeTab === 'local' ? [...new Set(savedContactIds)].sort() : []),
     [activeTab, savedContactIds],
   );
 
@@ -90,9 +93,21 @@ export function useContactsList(
   // remain a separate exception - there the set is already limited to starred contacts.
   const hasExplicitScope = activeTab === 'local' || Boolean(selectedOrg?.trim()) || Boolean(selectedGroupOrgs?.length);
   const hasQuery = debouncedSearch.trim() !== '' || hasExplicitScope;
+  const localFuzzy = effectiveTab === 'local' && debouncedSearch.trim() !== '';
+  const fuzzyFavorites = localFuzzy && savedKey.length <= MAX_CACHED_SAVED_CONTACTS;
+
+  // Reuse the bounded favorite set across fuzzy terms. The existing ['contacts']
+  // invalidations after sync/import refresh it; inactive ID sets expire immediately.
+  const favoriteSet = useQuery({
+    enabled: fuzzyFavorites,
+    queryKey: ['contacts', 'favorite-set', { ids: savedKey, hideEmptyContacts, testMode }],
+    queryFn: ({ signal }) => loadFavoriteSet(getContactsService(), savedKey, hideEmptyContacts, signal),
+    staleTime: 30_000,
+    gcTime: 0,
+  });
 
   const query = useInfiniteQuery({
-    enabled: hasQuery,
+    enabled: hasQuery && !fuzzyFavorites,
     queryKey: [
       'contacts',
       'search',
@@ -107,70 +122,86 @@ export function useContactsList(
         hideEmptyContacts,
       },
     ],
-    queryFn: ({ pageParam }) =>
-      getContactsService().search({
+    queryFn: async (context) => {
+      const cursor = context.pageParam;
+      const page = await getContactsService().search({
         activeTab: effectiveTab,
         search: debouncedSearch,
         organization: effectiveOrg,
         organizations: phoneSearch ? null : selectedGroupOrgs,
-        savedIds: savedContactIds,
+        savedIds: savedKey,
         limit: CONTACTS_PAGE_SIZE,
-        offset: pageParam,
+        offset: typeof cursor === 'number' ? cursor : cursor.offset,
+        signal: localFuzzy && !fuzzyFavorites ? context.signal : undefined,
         hideEmpty: hideEmptyContacts,
-      }),
-    initialPageParam: 0,
+      });
+      if (typeof cursor !== 'number' && cursor.generation !== page.directoryGeneration) {
+        throw favoriteResultsChanged();
+      }
+      return page;
+    },
+    initialPageParam: 0 as number | { offset: number; generation: string },
     getNextPageParam: (lastPage, allPages) => {
       const loaded = allPages.reduce((sum, page) => sum + page.contacts.length, 0);
-      return lastPage.contacts.length === CONTACTS_PAGE_SIZE && loaded < lastPage.total ? loaded : undefined;
+      if (lastPage.contacts.length !== CONTACTS_PAGE_SIZE || loaded >= lastPage.total) return undefined;
+      return lastPage.directoryGeneration ? { offset: loaded, generation: lastPage.directoryGeneration } : loaded;
     },
-    placeholderData: keepPreviousData,
+    // Never temporarily display a different saved selection after IDs change.
+    placeholderData: effectiveTab === 'local' ? undefined : keepPreviousData,
     staleTime: 30_000,
   });
 
+  const activeQuery = fuzzyFavorites ? favoriteSet : query;
+  const { isError, error, isFetching, isLoading } = activeQuery;
   useEffect(() => {
-    if (query.isError) {
-      toast.error(translateBackendError(query.error, t), {
+    if (isError) {
+      toast.error(translateBackendError(error, t), {
         id: 'contacts-load-error',
         description: t('errorLoadContacts'),
       });
     }
-  }, [query.isError, query.error, t]);
+  }, [isError, error, t]);
 
   // A visible sign of an ongoing search: while the debounced request runs,
   // keep the loading toast at the bottom (the same slot as sync progress).
   useEffect(() => {
-    if (query.isFetching && debouncedSearch.trim() !== '') {
+    if (isFetching && debouncedSearch.trim() !== '') {
       toast.loading(t('searchInProgress'), { id: 'search-progress-toast', duration: Infinity });
     } else {
       toast.dismiss('search-progress-toast');
     }
-  }, [query.isFetching, debouncedSearch, t]);
+  }, [isFetching, debouncedSearch, t]);
 
-  const contacts = useMemo(
-    () => (hasQuery ? (query.data?.pages.flatMap((page) => page.contacts) ?? []) : []),
-    [hasQuery, query.data],
-  );
-  const total = hasQuery ? (query.data?.pages[0]?.total ?? 0) : 0;
+  const contacts = useMemo(() => {
+    if (!hasQuery) return [];
+    if (fuzzyFavorites) return favoriteSet.data?.filter((contact) => localSearch.match(contact, debouncedSearch)) ?? [];
+    return query.data?.pages.flatMap((page) => page.contacts) ?? [];
+  }, [hasQuery, fuzzyFavorites, favoriteSet.data, debouncedSearch, query.data]);
+  // The sidebar virtualizes contact rows. A filtered bounded set is already
+  // complete, so fuzzy search does not need another IPC request on scroll.
+  const total = fuzzyFavorites ? contacts.length : hasQuery ? (query.data?.pages[0]?.total ?? 0) : 0;
 
   // The result for the current input is not known yet while the debounce lags
   // behind the raw search string, or the query for it is still loading/fetching
   // (including keepPreviousData placeholders). Only once it settles may the UI
   // claim "no matches".
   const isSearchPending =
-    search.trim() !== debouncedSearch.trim() || (hasQuery && (query.isLoading || query.isPlaceholderData));
+    search.trim() !== debouncedSearch.trim() || (hasQuery && (isLoading || activeQuery.isPlaceholderData));
 
   return {
     contacts,
     total,
-    isLoading: hasQuery && query.isLoading,
-    isFetching: hasQuery && query.isFetching,
+    isLoading: hasQuery && isLoading,
+    isFetching: hasQuery && isFetching,
     isSearchPending,
-    isFetchingNextPage: query.isFetchingNextPage,
-    hasNextPage: query.hasNextPage ?? false,
-    fetchNextPage: () => void query.fetchNextPage(),
-    isError: query.isError,
-    error: query.error,
-    refetch: () => void query.refetch(),
-    limitReached: total > contacts.length && !query.hasNextPage,
+    isFetchingNextPage: !fuzzyFavorites && query.isFetchingNextPage,
+    hasNextPage: !fuzzyFavorites && (query.hasNextPage ?? false),
+    fetchNextPage: () => {
+      if (!fuzzyFavorites) void query.fetchNextPage();
+    },
+    isError,
+    error,
+    refetch: () => void activeQuery.refetch(),
+    limitReached: !fuzzyFavorites && total > contacts.length && !query.hasNextPage,
   };
 }

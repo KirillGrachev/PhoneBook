@@ -77,6 +77,10 @@ pub use model::{AdDuplicateRecord, Employee, SearchPage, SearchParams, UserRecor
 /// Small cache of ready pages: repeated/backward input must not every
 /// time serialize on the shared `Mutex<Connection>`.
 const SEARCH_CACHE_LIMIT: usize = 64;
+/// The encrypted configuration is limited to 1 MiB, including saved identifiers.
+const MAX_SAVED_SELECTION_BYTES: usize = 1024 * 1024;
+/// Avoid retaining large favorite sets as keys in the shared page cache.
+const MAX_CACHED_SAVED_IDS: usize = 5_000;
 
 /// Maximum avatar size served from the cache (2 MiB). Read queries bound the
 /// photo payload by this limit so an oversized blob is never fully allocated.

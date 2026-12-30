@@ -59,6 +59,7 @@ export interface OrgGroupDto {
 export interface SearchPageDto {
   items: EmployeeDto[];
   total: number;
+  directoryGeneration: string | null;
 }
 
 // SearchParamsDto from src-tauri/src/services/db/model.rs (SearchParams)

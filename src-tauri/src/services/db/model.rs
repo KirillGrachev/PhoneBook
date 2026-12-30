@@ -112,6 +112,8 @@ pub struct UserRecord {
 pub struct SearchPage {
     pub items: Vec<Employee>,
     pub total: u64,
+    /// Snapshot version for exact saved-contact pages; null for ordinary searches.
+    pub directory_generation: Option<String>,
 }
 
 /// Parameters of the `search_contacts` command.
