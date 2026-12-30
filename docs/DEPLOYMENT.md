@@ -46,7 +46,7 @@ PowerShell:
 
 ```powershell
 $env:KMPB_EMBED_CONFIG = "$PWD/profiles/kmaruda.json"
-npm run tauri build -- --features embedded-config
+npm.cmd run tauri build -- --features embedded-config -- --locked
 ```
 
 The profile is validated at build time (JSON and format marker) and included
