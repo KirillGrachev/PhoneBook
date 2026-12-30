@@ -5,6 +5,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.39]
+
 ### Security
 
 - LDAP passwords are bound to the exact connection identity. After updating, enter saved service-account passwords again; legacy name-only credentials are never reused automatically. Windows-session authentication is unaffected. Managed service-account profiles offer password-only re-entry without unlocking connection settings.
@@ -13,6 +15,12 @@ follows [Semantic Versioning](https://semver.org/).
 - Updated vulnerable npm and Rust dependencies; PRs now run OSV checks before release.
 - Release publishing requires a matching version tag on main, successful CI and OSV checks for that commit, and a new release version. Existing releases are never overwritten.
 - Serialized encrypted cache writes preserve the newest committed data; deduplication invalidates stale search results.
+- Credential and key buffers are cleared after use where possible. Debug output
+  does not expose LDAP passwords or encryption key material.
+- Key recovery authenticates the existing encrypted containers before accepting
+  an alternative key. Failed reads, conflicting key carriers and truncated
+  encrypted migration files are preserved rather than silently overwritten.
+  Existing encrypted application data is migrated before a fresh key is created.
 
 - vCard exports now escape all CR/LF variants, discard malformed UID values and omit directory-based fallback ids in desktop and demo modes.
 - Contact diagnostic events retain only action flags/counts; employee identifiers, names, email addresses, phone numbers, target URLs, duplicate names and raw error text are no longer recorded.
@@ -40,8 +48,8 @@ follows [Semantic Versioning](https://semver.org/).
   and the user must enable them after review. Exchange files are also capped at
   10 MiB and group ids/names reject control characters.
 - LDAP diagnostics sample search is now bounded to prevent unbounded queries.
-- The zbus 5.19 advisory exception is documented through cargo-audit,
-  cargo-deny and OSV.
+- Updated `zbus` to 5.19.2, `zvariant` to 5.15.2, `parse5` to 8.1.1,
+  `semver` to 6.3.2 and `minimatch` to 11.0.25 to address reported dependency advisories.
 - The configuration encryption key is now derived from the cache key with a
   domain-separated SHA-256 context; legacy configs are migrated on load.
 - The MSI uninstaller validates product codes, no longer recursively removes
@@ -57,6 +65,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- Saved contacts use exact database pagination, including selections larger
+  than 1,000 or 5,000 IDs when their encoded size fits the 1 MiB limit.
+  Common fuzzy favorite searches reuse a bounded set; large searches stream
+  smaller pages, with consistent totals and deterministic ordering.
+- Canceled frontend searches stop consuming results before conversion or caching.
+  Already dispatched native SQLite work may still complete.
 - External phonebook duplicate detection uses a normalized HashMap; file reads
   are bounded and configured paths are deduplicated.
 - Search cache is invalidated after DB commits; `PRAGMA optimize` is moved
@@ -72,6 +86,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Independent directory searches can complete out of order without returning
+  another query's results. Reloading the WebView no longer leaves the search
+  counter out of sync. Sidebar, colleague and manager searches are independent.
+- Saved-contact pages cannot combine snapshots after a directory change;
+  a changed selection or generation is reloaded instead.
 - LDAP bind failure now fails over to the next domain controller, retrying only
   transient errors; auth, TLS, protocol and validation failures are never retried.
 - Sync single-flight claim is made atomic; completion is cleared and emitted via
@@ -86,6 +105,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Internal
 
+- Updated the README with application screenshots and a demonstration GIF.
+- Documented reproducible Windows builds, the declared Rust 1.94 minimum,
+  Node.js prerequisites, locked npm installation and the process-local ASCII
+  temporary directory workaround for WiX.
+- Version consistency checks include the root package entries in both lockfiles.
 - Added the `zeroize` dependency.
 - Added the `sha2` dependency for config-key domain separation.
 - Added unit tests for the atomic rename retry, the quarantine retention cap
@@ -685,7 +709,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.38...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.39...HEAD
+[0.2.39]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.38...v0.2.39
 [0.2.38]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.37...v0.2.38
 [0.2.37]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.36...v0.2.37
 [0.2.36]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.35...v0.2.36

@@ -26,6 +26,7 @@ jobs:
       actions: read
     outputs:
       tag: ${{ steps.release-gate.outputs.tag }}
+      commit: ${{ steps.release-gate.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -64,26 +65,34 @@ jobs:
             echo "::error::Release commit must be on main"
             exit 1
           fi
-          for workflow in ci.yml osv-scanner.yml; do
+          for workflow in ci.yml osv-scanner.yml codeql.yml; do
             runs=$(gh run list --workflow "$workflow" --branch main --event push --commit "$commit" --limit 10 --json headSha,status,conclusion)
             if ! jq -e --arg sha "$commit" '.[0] | .headSha == $sha and .status == "completed" and .conclusion == "success"' <<< "$runs" > /dev/null; then
               echo "::error::${workflow} has no current successful main run for this exact release commit"
               exit 1
             fi
           done
+          # The standalone/installer packaging must have completed on this exact main commit.
+          runs=$(gh run list --workflow release-dry-run.yml --branch main --event workflow_dispatch --commit "$commit" --limit 10 --json headSha,status,conclusion)
+          if ! jq -e --arg sha "$commit" '.[0] | .headSha == $sha and .status == "completed" and .conclusion == "success"' <<< "$runs" > /dev/null; then
+            echo "::error::Release dry run has no successful main run for this exact release commit"
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
   windows:
     name: Windows installers (MSI / NSIS)
     needs: [version, sbom]
     runs-on: windows-latest
     timeout-minutes: 90
-    # The only job that publishes: tauri-action creates the draft release and
-    # gh uploads assets / unpublishes it, which needs contents: write.
+    # Only this job may create and publish a release.
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Refuse to overwrite any existing release
         shell: pwsh
@@ -113,94 +122,57 @@ jobs:
         with:
           workspaces: src-tauri
 
-      # Builds the MSI and NSIS installers and attaches them to a draft GitHub Release.
-      # tauri-action runs beforeBuildCommand from tauri.conf.json (npm run build).
-      - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__
-          releaseName: 'v__VERSION__'
-          releaseBody: |
-            ## Install
-
-            Normal users: use `KMAruda.PhoneBook___VERSION___x64-setup.exe`. The
-            `KMAruda.PhoneBook___VERSION___x64_ru-RU.msi` is the MSI payload for
-            enterprise deployment. The WebView2 bootstrapper is embedded in the
-            installer.
-
-            ## What changed
-
-            See the commit list and the generated changelog for this release.
-          releaseDraft: true
-          prerelease: false
-          args: --bundles msi,nsis
-
-      - name: Package portable, symbols and checksums
+      - name: Build and verify exact Windows artifacts
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -ne $env:RELEASE_COMMIT) { throw "Release checkout changed" }
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $release = "v$version"
-          if ($release -ne $env:RELEASE_TAG) { throw "Release version changed after verification" }
-          $bundle = "src-tauri/target/release/bundle"
-          $portable = "KMAruda.PhoneBook_${version}_windows-x64_portable.zip"
-          $symbols = "KMAruda.PhoneBook_${version}_windows-x64_symbols.zip"
-          $checksums = "SHA256SUMS-windows-x64.txt"
+          if ("v$version" -ne $env:RELEASE_TAG) { throw "Release version changed" }
+          $notes = "docs/RELEASE_NOTES_$version.md"
+          if (-not (Test-Path -LiteralPath $notes)) { throw "Missing release notes: $notes" }
+          git diff --exit-code HEAD --
+          ./scripts/package-windows-release.ps1 -SbomPath "artifacts/sbom/npm.cdx.json"
+          git diff --exit-code HEAD --
 
-          Copy-Item "src-tauri/target/release/kmaruda-phonebook.exe" "KMAruda.PhoneBook.exe" -Force
-          Compress-Archive -Path "KMAruda.PhoneBook.exe" -DestinationPath $portable -Force
-
-          if (Test-Path "src-tauri/target/release/kmaruda_phonebook.pdb") {
-            Copy-Item "src-tauri/target/release/kmaruda_phonebook.pdb" "KMAruda.PhoneBook.pdb" -Force
-            Compress-Archive -Path "KMAruda.PhoneBook.pdb" -DestinationPath $symbols -Force
-          } else {
-            $symbols = $null
-          }
-
-          $files = @(
-            (Join-Path $bundle "nsis/KMAruda PhoneBook_${version}_x64-setup.exe"),
-            (Join-Path $bundle "msi/KMAruda PhoneBook_${version}_x64_ru-RU.msi"),
-            (Join-Path (Get-Location) $portable)
-          )
-          if ($symbols) {
-            $files += (Join-Path (Get-Location) $symbols)
-          }
-          $lines = foreach ($file in $files) {
-            if (Test-Path $file) {
-              $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
-              "$hash  $(Split-Path $file -Leaf)"
-            }
-          }
-          $lines | Set-Content -Encoding ascii $checksums
-
-          # Artifact smoke check: both installers must exist, and signature
-          # status is recorded even while the project has no Authenticode cert.
-          $required = @(
-            (Join-Path $bundle "nsis/KMAruda PhoneBook_${version}_x64-setup.exe"),
-            (Join-Path $bundle "msi/KMAruda PhoneBook_${version}_x64_ru-RU.msi"),
-            (Join-Path (Get-Location) $portable)
-          )
-          foreach ($file in $required) {
-            if (-not (Test-Path $file)) { throw "missing release artifact: $file" }
-            $signature = Get-AuthenticodeSignature $file
-            Write-Output "artifact: $file; signature: $($signature.Status)"
-          }
-          if ((Get-Content $checksums).Count -lt 3) {
-            throw "checksum file is incomplete: $checksums"
-          }
-
-          gh release upload $release $portable $checksums
-          if ($symbols) {
-            gh release upload $release $symbols
-          }
-          if (Test-Path "artifacts/sbom/npm.cdx.json") {
-            gh release upload $release "artifacts/sbom/npm.cdx.json"
-          }
-          gh release edit $release --draft=false
+      - name: Publish verified draft release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:RELEASE_TAG
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $notes = "docs/RELEASE_NOTES_$version.md"
+          if ((git rev-parse HEAD).Trim() -ne $env:RELEASE_COMMIT -or "v$version" -ne $tag) { throw "Release identity changed" }
+          # Recheck the remote tag immediately before creating a release, including annotated tags.
+          $refs = @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          $peeled = @($refs | Where-Object { $_ -match '\^\{\}$' })
+          $tagLine = if ($peeled.Count -eq 1) { $peeled[0] } elseif ($refs.Count -eq 1) { $refs[0] } else { throw "Unexpected remote tag" }
+          if (($tagLine -split '\s+')[0] -ne $env:RELEASE_COMMIT) { throw "Remote tag changed" }
+          $existing = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if ($existing -contains $tag) { throw "Release already exists" }
+          ./scripts/verify-release-assets.ps1 -Directory "artifacts/release" -Version $version -RequireSbom
+          $files = @(Get-ChildItem -LiteralPath "artifacts/release" -File | Sort-Object Name)
+          $paths = @($files.FullName)
+          gh release create $tag --verify-tag --draft --title $tag --notes-file $notes @paths
+
+          # GitHub records a digest for each uploaded asset; verify the exact names,
+          # sizes and bytes before publishing the draft. A mismatch leaves it a draft.
+          $releases = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | {id,tag_name,draft}' | ForEach-Object { $_ | ConvertFrom-Json })
+          $draft = @($releases | Where-Object { $_.tag_name -ceq $tag -and $_.draft })
+          if ($draft.Count -ne 1) { throw "Expected one new draft release" }
+          $uploaded = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases/$($draft[0].id)/assets?per_page=100" --jq '.[] | {name,size,digest,state}' | ForEach-Object { $_ | ConvertFrom-Json })
+          ./scripts/verify-release-assets.ps1 -Directory "artifacts/release" -Version $version -RequireSbom -Uploaded $uploaded
+          # Publish the explicitly verified draft by ID rather than reselecting it by name.
+          $published = gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($draft[0].id)" -F draft=false --jq '{id,tag_name,draft}' | ConvertFrom-Json
+          if ($published.id -ne $draft[0].id -or $published.tag_name -cne $tag -or $published.draft -ne $false) { throw "Release publication was not confirmed" }
 
   sbom:
     name: Software bill of materials
@@ -209,6 +181,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
