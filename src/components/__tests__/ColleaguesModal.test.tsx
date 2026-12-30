@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -85,5 +85,26 @@ describe('ColleaguesModal', () => {
 
     expect(await screen.findByText('noResultsInDept')).toBeTruthy();
     expect(screen.queryByText('loading')).toBeNull();
+  });
+});
+
+describe('colleague query cancellation', () => {
+  it('aborts only its own observer when the modal closes', async () => {
+    let resolve!: (page: ContactsPage) => void;
+    const pending = new Promise<ContactsPage>((yes) => {
+      resolve = yes;
+    });
+    searchMock.mockReset().mockReturnValueOnce(pending);
+    const view = renderModal();
+    await waitFor(() => expect(searchMock).toHaveBeenCalledTimes(1));
+    const signal = searchMock.mock.calls[0][0].signal as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    view.unmount();
+    expect(signal.aborted).toBe(true);
+    await act(async () => {
+      resolve({ contacts: [], total: 0 });
+      await pending;
+    });
+    expect(searchMock).toHaveBeenCalledTimes(1);
   });
 });

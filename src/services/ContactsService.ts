@@ -26,7 +26,7 @@ export interface ContactsQuery {
   offset?: number;
   /** Hide accounts without email and phones. */
   hideEmpty?: boolean;
-  /** Cancels additional page fetches in a large local favorite scan. */
+  /** Stops this caller from dispatching or consuming canceled search results. */
   signal?: AbortSignal;
 }
 

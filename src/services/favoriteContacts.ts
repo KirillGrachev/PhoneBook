@@ -85,7 +85,8 @@ export async function loadFavoriteSet(
   }
   const contacts: Contact[] = [];
   await visitFavoriteSet(
-    (savedIds, hideEmpty, offset, limit) => service.search({ activeTab: 'local', savedIds, hideEmpty, offset, limit }),
+    (savedIds, hideEmpty, offset, limit) =>
+      service.search({ activeTab: 'local', savedIds, hideEmpty, offset, limit, signal }),
     ids,
     hideEmpty,
     (contact) => contacts.push(contact),
