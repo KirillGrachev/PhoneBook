@@ -150,8 +150,8 @@ impl Db {
             std::fs::create_dir_all(parent)?;
         }
         let key = encryption::database_key(db_path)?;
-        let image: Option<Vec<u8>> = match encryption::load(db_path, &key)? {
-            encryption::LoadOutcome::Bytes(bytes) => Some(bytes),
+        let image = match encryption::load(db_path, &key)? {
+            encryption::LoadOutcome::Bytes(bytes) => Some(zeroize::Zeroizing::new(bytes)),
             encryption::LoadOutcome::Missing => None,
             encryption::LoadOutcome::Foreign => {
                 warn!(target: "db", "файл кэша не является нашим контейнером — пересоздаю");
@@ -184,7 +184,7 @@ impl Db {
             | OpenFlags::SQLITE_OPEN_CREATE;
         let mut conn = Connection::open_with_flags(&db_uri, flags)?;
         Self::apply_pragmas(&conn)?;
-        if let Some(bytes) = image.as_deref() {
+        if let Some(bytes) = image.as_ref() {
             encryption::restore(&mut conn, bytes)?;
         }
         schema::ensure_schema(&conn)?;
@@ -207,7 +207,7 @@ impl Db {
             conn: Arc::new(Mutex::new(conn)),
             flush_lock: Arc::new(Mutex::new(())),
             path: Some(db_path.to_path_buf()),
-            key: Arc::new(zeroize::Zeroizing::new(key)),
+            key: Arc::new(key),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(readers)),
@@ -301,7 +301,7 @@ impl Db {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut conn = self.lock();
-        let bytes = encryption::serialize(&mut conn)?;
+        let bytes = zeroize::Zeroizing::new(encryption::serialize(&mut conn)?);
         drop(conn);
         // Searches and mutations are not blocked by encryption or disk I/O.
         save(path, &self.key, &bytes)

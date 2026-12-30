@@ -1,9 +1,11 @@
 //! Shared managed application state.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 use tauri::{AppHandle, Manager};
 use tracing::{info, warn};
@@ -44,13 +46,17 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn init(app: &AppHandle) -> Result<Self, AppError> {
+    pub fn prepare_data_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
         let config_dir = app.path().app_data_dir().map_err(|e| {
             AppError::Config(format!(
                 "не удалось определить папку данных приложения: {e}"
             ))
         })?;
         migrate_legacy_app_data(app, &config_dir)?;
+        Ok(config_dir)
+    }
+
+    pub fn init(config_dir: PathBuf) -> Result<Self, AppError> {
         let db = Db::open(&config_dir.join("phonebook.db"))?;
         Ok(Self {
             config_dir,
@@ -266,6 +272,74 @@ fn cleanup_legacy_local_data(app: &AppHandle, config_dir: &Path) {
     }
 }
 
+// Do not discard an old encrypted container or its only DPAPI recovery key
+// when the destination already contains a different protected file.
+fn ensure_protected_migration_no_conflict(old: &Path, new: &Path) -> std::io::Result<()> {
+    for (name, magic) in [
+        ("phonebook.key", None),
+        ("config.key", None),
+        ("phonebook.db", Some(b"KMPBENC1")),
+        ("config.json", Some(b"KMPBCFG1")),
+    ] {
+        let source = old.join(name);
+        let destination = new.join(name);
+        let (source_meta, destination_meta) = match (
+            fs::symlink_metadata(&source),
+            fs::symlink_metadata(&destination),
+        ) {
+            (Ok(source), Ok(destination)) => (source, destination),
+            (Err(error), _) | (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                continue
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
+        if !source_meta.file_type().is_file() || !destination_meta.file_type().is_file() {
+            return Err(std::io::Error::other(
+                "Unsupported protected migration file type; original data preserved",
+            ));
+        }
+        if let Some(magic) = magic {
+            let recognized = |path: &Path| -> std::io::Result<bool> {
+                let mut prefix = Vec::with_capacity(magic.len());
+                fs::File::open(path)?
+                    .take(magic.len() as u64)
+                    .read_to_end(&mut prefix)?;
+                Ok(!prefix.is_empty() && magic.starts_with(&prefix))
+            };
+            if !recognized(&source)? && !recognized(&destination)? {
+                continue;
+            }
+        }
+        if source_meta.len() != destination_meta.len() || !files_equal(&source, &destination)? {
+            return Err(std::io::Error::other(
+                "Conflicting protected migration files; original data preserved",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn files_equal(left: &Path, right: &Path) -> std::io::Result<bool> {
+    let mut left = fs::File::open(left)?;
+    let mut right = fs::File::open(right)?;
+    let mut a = Zeroizing::new([0u8; 8192]);
+    let mut b = Zeroizing::new([0u8; 8192]);
+    loop {
+        let count = left.read(&mut *a)?;
+        if count == 0 {
+            return Ok(right.read(&mut *b)? == 0);
+        }
+        match right.read_exact(&mut b[..count]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if a[..count] != b[..count] {
+            return Ok(false);
+        }
+    }
+}
+
 /// Extracted separately to test the transfer without a Tauri `AppHandle`.
 fn migrate_legacy_dir(old_dir: &Path, new_dir: &Path) -> std::io::Result<bool> {
     if !old_dir.is_dir() || old_dir == new_dir {
@@ -281,6 +355,7 @@ fn migrate_legacy_dir(old_dir: &Path, new_dir: &Path) -> std::io::Result<bool> {
         }
     }
 
+    ensure_protected_migration_no_conflict(old_dir, new_dir)?;
     // Copy everything recursively (files and subdirectories).
     copy_dir_recursive(old_dir, new_dir)?;
     // All entries have been transferred successfully; safe to remove old dir.
@@ -363,6 +438,73 @@ mod tests {
             b"deep db"
         );
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn moves_existing_encrypted_data_without_provisioning_fresh_carriers() {
+        let root = temp_dir("protected-migration");
+        let old = root.join(LEGACY_DATA_DIR);
+        let new = root.join("KMAruda PhoneBook");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("phonebook.db"), b"KMPBENC1synthetic").unwrap();
+        fs::write(old.join("config.key"), b"KMPBKEY1synthetic-carrier").unwrap();
+        assert!(migrate_legacy_dir(&old, &new).unwrap());
+        assert_eq!(
+            fs::read(new.join("phonebook.db")).unwrap(),
+            b"KMPBENC1synthetic"
+        );
+        assert_eq!(
+            fs::read(new.join("config.key")).unwrap(),
+            b"KMPBKEY1synthetic-carrier"
+        );
+        assert!(!new.join("phonebook.key").exists());
+        assert!(!old.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protected_file_conflict_preserves_both_directories() {
+        let root = temp_dir("protected-conflict");
+        let old = root.join(LEGACY_DATA_DIR);
+        let new = root.join("KMAruda PhoneBook");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("phonebook.key"), b"KMPBKEY1old").unwrap();
+        fs::write(new.join("phonebook.key"), b"KMPBKEY1new").unwrap();
+        fs::write(old.join("phonebook.db"), b"KMPBENC1synthetic").unwrap();
+        assert!(migrate_legacy_dir(&old, &new).is_err());
+        assert_eq!(fs::read(old.join("phonebook.key")).unwrap(), b"KMPBKEY1old");
+        assert_eq!(fs::read(new.join("phonebook.key")).unwrap(), b"KMPBKEY1new");
+        assert!(old.join("phonebook.db").exists());
+        assert!(!new.join("phonebook.db").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn truncated_encrypted_prefix_conflict_preserves_both_directories() {
+        let root = temp_dir("truncated-protected-conflict");
+        let old = root.join(LEGACY_DATA_DIR);
+        let new = root.join("KMAruda PhoneBook");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        for (name, magic) in [("phonebook.db", b"KMPBENC1"), ("config.json", b"KMPBCFG1")] {
+            for length in 1..magic.len() {
+                for (source, destination) in [
+                    (&magic[..length], &b"plain"[..]),
+                    (&b"plain"[..], &magic[..length]),
+                ] {
+                    fs::write(old.join(name), source).unwrap();
+                    fs::write(new.join(name), destination).unwrap();
+                    assert!(migrate_legacy_dir(&old, &new).is_err());
+                    assert_eq!(fs::read(old.join(name)).unwrap(), source);
+                    assert_eq!(fs::read(new.join(name)).unwrap(), destination);
+                }
+            }
+            fs::remove_file(old.join(name)).unwrap();
+            fs::remove_file(new.join(name)).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
+use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::services::config::{
@@ -131,6 +132,7 @@ pub async fn set_ldap_password(
     org: Option<LdapOrgInput>,
 ) -> Result<(), AppError> {
     let config_dir = state.config_dir.clone();
+    let password = password.map(Zeroizing::new);
     run_blocking(move || {
         ConfigStore::set_password_for_connection(&config_dir, &organization, password, org)
     })
@@ -290,8 +292,8 @@ pub async fn test_ldap_connection(
     // keyring on first access may think for seconds — we do not block
     // the async-runtime and the main window thread.
     let password = match password_override
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+        .map(Zeroizing::new)
+        .filter(|value| !value.trim().is_empty())
     {
         Some(password) => Some(password),
         None if org.use_integrated_auth
@@ -310,7 +312,7 @@ pub async fn test_ldap_connection(
         ldap_url: org.ldap_url.as_str(),
         base_dn: org.base_dn.as_str(),
         bind_dn: org.bind_dn.as_deref(),
-        password: password.as_deref(),
+        password: password.as_ref().map(|value| value.as_str()),
         use_start_tls: org.use_start_tls,
         allow_invalid_tls: org.allow_invalid_tls,
         use_integrated_auth: org.use_integrated_auth,

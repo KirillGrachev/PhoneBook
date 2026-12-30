@@ -12,6 +12,7 @@ use std::path::Path;
 
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use getrandom::getrandom;
+use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"KMPBLOG1";
 const NONCE_BYTES: usize = 12;
@@ -19,7 +20,7 @@ const LOG_FILE: &str = "phonebook.log";
 
 pub struct EncryptedLogWriter {
     file: File,
-    key: [u8; 32],
+    key: Zeroizing<[u8; 32]>,
 }
 
 impl EncryptedLogWriter {
@@ -44,8 +45,8 @@ impl Write for EncryptedLogWriter {
         }
         let mut nonce = [0u8; NONCE_BYTES];
         getrandom(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
-        let cipher =
-            Aes256Gcm::new_from_slice(&self.key).map_err(|e| io::Error::other(e.to_string()))?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key[..])
+            .map_err(|e| io::Error::other(e.to_string()))?;
         let ciphertext = cipher
             .encrypt(Nonce::from_slice(&nonce), buf)
             .map_err(|e| io::Error::other(e.to_string()))?;

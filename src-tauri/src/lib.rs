@@ -78,13 +78,15 @@ pub fn run() {
         .setup(|app| {
             remove_legacy_plaintext_state(app.handle());
             clear_webview_profile(app.handle());
-            init_tracing(app.handle());
+            // Move legacy data before the encrypted log or DB can provision keys.
+            let config_dir = AppState::prepare_data_dir(app.handle())?;
+            init_tracing(app.handle(), &config_dir);
             info!(
                 version = env!("CARGO_PKG_VERSION"),
                 "запуск телефонного справочника"
             );
 
-            let state = AppState::init(app.handle())?;
+            let state = AppState::init(config_dir)?;
             app.manage(state);
 
             init_tray(app)?;
@@ -188,7 +190,7 @@ fn remove_legacy_plaintext_state(app: &AppHandle) {
     }
 }
 
-fn init_tracing(app: &AppHandle) {
+fn init_tracing(app: &AppHandle, config_dir: &std::path::Path) {
     let default_filter = if cfg!(debug_assertions) {
         "app_lib=debug,info"
     } else {
@@ -200,14 +202,9 @@ fn init_tracing(app: &AppHandle) {
     let log_dir = app
         .path()
         .app_log_dir()
-        .or_else(|_| app.path().app_data_dir())
-        .unwrap_or_else(|_| std::env::temp_dir());
+        .unwrap_or_else(|_| config_dir.to_path_buf());
     let _ = std::fs::create_dir_all(&log_dir);
-    let key_path = app
-        .path()
-        .app_data_dir()
-        .map(|dir| dir.join("config.json"))
-        .unwrap_or_else(|_| log_dir.join("config.json"));
+    let key_path = config_dir.join("config.json");
     let writer = services::encrypted_log::EncryptedLogWriter::new(&log_dir, &key_path);
     match writer {
         Ok(writer) => {

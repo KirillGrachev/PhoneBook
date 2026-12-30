@@ -16,7 +16,7 @@ use std::path::Path;
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use getrandom::getrandom;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 
@@ -40,14 +40,14 @@ const CONFIG_KEY_CONTEXT: &[u8] = b"kmaruda-phonebook/config-key/v1";
 /// Hashes `CONFIG_KEY_CONTEXT || db_key` with SHA-256 and uses the 32-byte
 /// digest as the config key. This ensures the config key is independent from
 /// the database cache key even though they share the same source material.
-pub fn derive_config_key(db_key: &[u8; KEY_BYTES]) -> [u8; KEY_BYTES] {
+pub fn derive_config_key(db_key: &[u8; KEY_BYTES]) -> Zeroizing<[u8; KEY_BYTES]> {
     let mut hasher = Sha256::new();
     hasher.update(CONFIG_KEY_CONTEXT);
     hasher.update(db_key);
-    let mut digest = Zeroizing::new([0u8; KEY_BYTES]);
-    digest.copy_from_slice(hasher.finalize().as_slice());
-    let mut key = [0u8; KEY_BYTES];
-    key.copy_from_slice(&digest[..]);
+    let mut digest = hasher.finalize();
+    let mut key = Zeroizing::new([0u8; KEY_BYTES]);
+    key.copy_from_slice(&digest);
+    digest[..].zeroize();
     key
 }
 
@@ -59,7 +59,7 @@ pub fn is_encrypted(bytes: &[u8]) -> bool {
 /// key; in production it loads the database key and derives the config key from
 /// it via domain-separated SHA-256.
 #[cfg(test)]
-pub fn config_key(_path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
+pub fn config_key(_path: &Path) -> Result<Zeroizing<[u8; KEY_BYTES]>, AppError> {
     let raw = [0x5au8; KEY_BYTES];
     Ok(derive_config_key(&raw))
 }
@@ -67,17 +67,17 @@ pub fn config_key(_path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
 /// Legacy config key: in production returns the raw database key (no derivation);
 /// in tests returns the fixed local key directly. Used for migration fallback.
 #[cfg(test)]
-pub fn legacy_config_key(_path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
-    Ok([0x5au8; KEY_BYTES])
+pub fn legacy_config_key(_path: &Path) -> Result<Zeroizing<[u8; KEY_BYTES]>, AppError> {
+    Ok(Zeroizing::new([0x5au8; KEY_BYTES]))
 }
 
 #[cfg(not(test))]
-pub fn legacy_config_key(path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
+pub fn legacy_config_key(path: &Path) -> Result<Zeroizing<[u8; KEY_BYTES]>, AppError> {
     crate::services::db::encryption::database_key(path)
 }
 
 #[cfg(not(test))]
-pub fn config_key(path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
+pub fn config_key(path: &Path) -> Result<Zeroizing<[u8; KEY_BYTES]>, AppError> {
     let db_key = crate::services::db::encryption::database_key(path)?;
     Ok(derive_config_key(&db_key))
 }
@@ -202,15 +202,15 @@ mod tests {
         let derived2 = derive_config_key(&db_key);
 
         // Deterministic: same input always produces the same output.
-        assert_eq!(derived1, derived2);
+        assert_eq!(*derived1, *derived2);
 
         // Domain-separated: the derived key must differ from the raw database key.
-        assert_ne!(derived1, db_key);
+        assert_ne!(*derived1, db_key);
 
         // Also verify that different database keys produce different config keys.
         let other_db_key = [0x43u8; KEY_BYTES];
         let other_derived = derive_config_key(&other_db_key);
-        assert_ne!(derived1, other_derived);
+        assert_ne!(*derived1, *other_derived);
     }
 
     #[test]
