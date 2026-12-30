@@ -196,6 +196,7 @@ export interface SyncStatusDto {
 export interface SearchPageDto {
   items: EmployeeDto[];
   total: number;
+  directoryGeneration?: string | null;
 }
 
 /** Search and filter parameters (the `search_contacts` command contract). */

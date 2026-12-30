@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { useContactsList } from '@/features/contacts/hooks/useContactsList';
 import { MockContactsService } from '@/services/MockContactsService';
+import type { Contact } from '@/types';
 import { useAppStore } from '@/store/useAppStore';
 
 const service = new MockContactsService();
@@ -19,6 +20,7 @@ function makeWrapper() {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   useAppStore.setState({ testMode: false });
 });
 
@@ -67,5 +69,80 @@ describe('useContactsList: локальный поиск и пагинация',
     // Once the query for the term settles, pending clears regardless of result.
     await waitFor(() => expect(result.current.isSearchPending).toBe(false), { timeout: 3000 });
     expect(result.current.isLoading).toBe(false);
+  });
+});
+
+describe('saved-contact set reuse', () => {
+  it('loads one bounded set for fuzzy terms, refreshes on contact invalidation, and pages an empty query', async () => {
+    useAppStore.setState({ testMode: true });
+    const rows: Contact[] = Array.from({ length: 1002 }, (_, index) => ({
+      id: `saved-${index.toString().padStart(4, '0')}`,
+      fullName: index === 1001 ? 'Beta Name' : 'Alpha Name',
+      email: `demo${index}@example.invalid`,
+    }));
+    const savedIds = rows.map((contact) => contact.id);
+    let generation = '1';
+    const search = vi
+      .spyOn(MockContactsService.prototype, 'search')
+      .mockImplementation(async ({ offset = 0, limit = 300, savedIds: selected }) => {
+        const allowed = new Set(selected ?? []);
+        const matching = rows.filter((contact) => allowed.has(contact.id));
+        return {
+          contacts: matching.slice(offset, offset + limit),
+          total: matching.length,
+          directoryGeneration: generation,
+        };
+      });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result, rerender } = renderHook(({ term, ids }) => useContactsList('local', term, null, ids), {
+      wrapper,
+      initialProps: { term: 'alpha', ids: savedIds },
+    });
+    await waitFor(() => expect(result.current.total).toBe(1001));
+    expect(result.current.hasNextPage).toBe(false);
+    expect(search.mock.calls.map(([query]) => query.offset)).toEqual([0, 1000]);
+    rerender({ term: 'beta', ids: savedIds });
+    await waitFor(() => expect(result.current.total).toBe(1));
+    expect(result.current.contacts[0].id).toBe(savedIds[1001]);
+    expect(search).toHaveBeenCalledTimes(2);
+    act(() => result.current.fetchNextPage());
+    expect(search).toHaveBeenCalledTimes(2);
+    rows[1001] = { ...rows[1001], fullName: 'Beta Updated' };
+    generation = '2';
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ['contacts'] });
+    });
+    await waitFor(() => expect(result.current.contacts[0].fullName).toBe('Beta Updated'));
+    expect(search).toHaveBeenCalledTimes(4);
+    const remaining = savedIds.slice(0, -1);
+    rerender({ term: 'beta', ids: remaining });
+    await waitFor(() => expect(result.current.total).toBe(0));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isError).toBe(false);
+    expect(search).toHaveBeenCalledTimes(6);
+    rerender({ term: '', ids: remaining });
+    await waitFor(() => expect(result.current.contacts.length).toBe(300));
+    expect(result.current.total).toBe(1001);
+    expect(result.current.hasNextPage).toBe(true);
+    expect(search.mock.calls.at(-1)?.[0]).toMatchObject({ limit: 300, offset: 0 });
+    // A same-size update between pages must not append a mixed snapshot.
+    generation = '3';
+    act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.contacts).toHaveLength(300);
+    expect(result.current.error).toMatchObject({ code: 'FAVORITES_CHANGED' });
+    act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.isError).toBe(false));
+    await waitFor(() => expect(result.current.isFetching).toBe(false));
+    act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.contacts).toHaveLength(600));
+    rerender({ term: '', ids: [savedIds[1000]] });
+    // A changed favorite selection never uses the previous pages as placeholder data.
+    expect(result.current.contacts.every((contact) => contact.id === savedIds[1000])).toBe(true);
+    await waitFor(() => expect(result.current.contacts).toHaveLength(1));
+    expect(result.current.contacts[0].id).toBe(savedIds[1000]);
   });
 });

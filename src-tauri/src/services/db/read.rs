@@ -8,7 +8,7 @@ use crate::error::AppError;
 
 use super::model::{AdDuplicateRecord, Employee, SearchPage, SearchParams};
 use super::schema::{EMPLOYEE_COLUMNS, LOOKUP_JOINS};
-use super::{Db, PHOTO_MAX_BYTES};
+use super::{Db, MAX_CACHED_SAVED_IDS, MAX_SAVED_SELECTION_BYTES, PHOTO_MAX_BYTES};
 
 /// Dynamic SQL parameter value.
 ///
@@ -31,8 +31,11 @@ impl ToSql for SqlValue {
 }
 impl Db {
     pub fn search(&self, search: SearchParams) -> Result<SearchPage, AppError> {
-        // requestId is only for cancelling stale requests, it does not affect the result
-        // affects it; otherwise every new id would miss the cache.
+        if let Some(ids) = search.ids.as_deref() {
+            let json = encode_saved_ids(ids)?;
+            return self.search_saved(&search, &json, ids.len());
+        }
+        // requestId cancels stale work; it does not describe the result.
         let mut cache_params = search.clone();
         cache_params.request_id = None;
         let cache_key = (self.search_generation.load(Ordering::SeqCst), cache_params);
@@ -49,8 +52,7 @@ impl Db {
                 self.return_read(reader);
                 match result {
                     Ok(page) => page,
-                    // A shared-cache reader might not see the schema (e.g.,
-                    // after deserialize): repeat on the main connection.
+                    // A shared-cache reader might not see the schema after deserialize.
                     Err(AppError::Db(_)) => {
                         let conn = self.lock();
                         self.search_locked(&conn, fallback)?
@@ -63,10 +65,45 @@ impl Db {
                 self.search_locked(&conn, search)?
             }
         };
-
         if page.items.len() <= 500 {
             if let Ok(mut cache) = self.search_cache.lock() {
                 cache.put(cache_key, page.clone());
+            }
+        }
+        Ok(page)
+    }
+
+    fn search_saved(
+        &self,
+        search: &SearchParams,
+        ids: &str,
+        id_count: usize,
+    ) -> Result<SearchPage, AppError> {
+        // A directory writer commits and increments generation under this same
+        // lock. Each page therefore carries the generation of its exact snapshot.
+        let conn = self.lock();
+        let generation = self.search_generation.load(Ordering::SeqCst);
+        let cache_key = if id_count <= MAX_CACHED_SAVED_IDS && ids.len() <= 256 * 1024 {
+            let mut params = search.clone();
+            params.request_id = None;
+            Some((generation, params))
+        } else {
+            None
+        };
+        if let Some(key) = &cache_key {
+            if let Ok(cache) = self.search_cache.lock() {
+                if let Some(page) = cache.get(key) {
+                    return Ok(page);
+                }
+            }
+        }
+        let limit = i64::from(search.limit.unwrap_or(300).clamp(1, 1_000));
+        let offset = i64::from(search.offset.unwrap_or(0));
+        let mut page = Self::by_ids(&conn, ids, search, limit, offset)?;
+        page.directory_generation = Some(generation.to_string());
+        if page.items.len() <= 500 {
+            if let (Some(key), Ok(mut cache)) = (cache_key, self.search_cache.lock()) {
+                cache.put(key, page.clone());
             }
         }
         Ok(page)
@@ -83,14 +120,6 @@ impl Db {
         // 0 no longer means "no limit" — it is just the default page.
         let limit = i64::from(search.limit.unwrap_or(300).clamp(1, 10_000));
         let offset = i64::from(search.offset.unwrap_or(0));
-
-        if let Some(ids) = search.ids.as_ref().filter(|ids| !ids.is_empty()) {
-            let all = Self::by_ids(conn, ids)?;
-            let total = all.len() as u64;
-            let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-            let items: Vec<_> = all.into_iter().skip(skip).take(limit as usize).collect();
-            return Ok(SearchPage { items, total });
-        }
 
         // Layout variants are built from the RAW query: a comma and a period
         // on the Russian layout these are "b" and "yu", and sanitizing before them would deprive
@@ -166,7 +195,11 @@ impl Db {
             let items = Self::browse(conn, &search, limit, offset)?;
             (items, total)
         };
-        Ok(SearchPage { items, total })
+        Ok(SearchPage {
+            items,
+            total,
+            directory_generation: None,
+        })
     }
 
     /// Binds the `organization` / `organizations` filters to the lookup
@@ -498,24 +531,50 @@ impl Db {
         query(conn, &sql, &args)
     }
 
-    fn by_ids(conn: &Connection, ids: &[String]) -> Result<Vec<Employee>, AppError> {
-        let mut result = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(400) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = format!(
-                "SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE users.object_guid IN ({placeholders}) ORDER BY users.sort_key"
-            );
-            let args: Vec<SqlValue> = chunk.iter().map(|id| SqlValue::Text(id.clone())).collect();
-            result.extend(query(conn, &sql, &args)?);
+    fn by_ids(
+        conn: &Connection,
+        ids: &str,
+        search: &SearchParams,
+        limit: i64,
+        offset: i64,
+    ) -> Result<SearchPage, AppError> {
+        if ids == "[]" {
+            return Ok(SearchPage {
+                items: Vec::new(),
+                total: 0,
+                directory_generation: None,
+            });
         }
-        result.sort_by(|a, b| {
-            let na = a.display_name.as_deref().unwrap_or_default();
-            let nb = b.display_name.as_deref().unwrap_or_default();
-            name_group(na)
-                .cmp(&name_group(nb))
-                .then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
-        });
-        Ok(result)
+        // JSON is a bound parameter, not generated SQL. SQLite's IN selection
+        // deduplicates IDs and uses the primary key without a variable per ID.
+
+        let mut conditions = "users.object_guid IN (SELECT value FROM json_each(?))".to_string();
+        push_empty_filter(&mut conditions, search);
+        let mut args = vec![SqlValue::Text(ids.to_owned())];
+        // Count and page use the same read snapshot, including during a sync.
+        let tx = conn.unchecked_transaction()?;
+        let total = query_scalar(
+            &tx,
+            &format!("SELECT COUNT(*) FROM users WHERE {conditions}"),
+            &args,
+        )? as u64;
+        let items = if offset >= total as i64 {
+            Vec::new()
+        } else {
+            let mut sql =
+                format!("SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE {conditions}");
+            sql.push_str(ORDER_SAVED_NAMES);
+            sql.push_str(" LIMIT ? OFFSET ?");
+            args.push(SqlValue::Int(limit));
+            args.push(SqlValue::Int(offset));
+            query(&tx, &sql, &args)?
+        };
+        tx.commit()?;
+        Ok(SearchPage {
+            items,
+            total,
+            directory_generation: None,
+        })
     }
 
     /// Employee card by GUID - a point selection for the contact card.
@@ -713,6 +772,25 @@ fn push_filters(sql: &mut String, args: &mut Vec<SqlValue>, search: &SearchParam
     }
 }
 
+fn encode_saved_ids(ids: &[String]) -> Result<String, AppError> {
+    let too_large =
+        || AppError::Validation("Saved contact identifiers exceed the 1 MiB request limit".into());
+    // Quotes, commas and brackets are a lower bound before JSON escaping.
+    let mut lower_bound = 2usize.saturating_add(ids.len().saturating_sub(1));
+    for id in ids {
+        lower_bound = lower_bound.saturating_add(id.len().saturating_add(2));
+        if lower_bound > MAX_SAVED_SELECTION_BYTES {
+            return Err(too_large());
+        }
+    }
+    let json = serde_json::to_string(ids)
+        .map_err(|_| AppError::Internal("Could not encode saved contact identifiers".into()))?;
+    if json.len() > MAX_SAVED_SELECTION_BYTES {
+        return Err(too_large());
+    }
+    Ok(json)
+}
+
 fn query(conn: &Connection, sql: &str, args: &[SqlValue]) -> Result<Vec<Employee>, AppError> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter()), row_to_employee)?;
@@ -729,6 +807,9 @@ fn query(conn: &Connection, sql: &str, args: &[SqlValue]) -> Result<Vec<Employee
 // supplemented by a GUID tie-break; otherwise pages could get shuffled
 // with identical sort_key.
 const ORDER_NAMES: &str = " ORDER BY CASE WHEN unicode(substr(users.sort_key, 1, 1)) BETWEEN 1072 AND 1105 THEN 0 ELSE 1 END, users.sort_key, users.object_guid";
+// Saved contacts historically put Russian letters first (a..ya and yo only).
+// U+0450 is not a Russian letter; preserve that grouping and add a GUID tie-break.
+const ORDER_SAVED_NAMES: &str = " ORDER BY CASE WHEN unicode(substr(users.sort_key, 1, 1)) BETWEEN 1072 AND 1103 OR unicode(substr(users.sort_key, 1, 1)) = 1105 THEN 0 ELSE 1 END, users.sort_key, users.object_guid";
 
 /// Name sort group: 0 - starts with Cyrillic, 1 - other (Latin, etc.).
 fn name_group(name: &str) -> u8 {
@@ -800,4 +881,78 @@ fn digits_sql(column: &str) -> String {
 fn fts_phrase(column: &str, value: &str) -> String {
     let escaped = value.replace('"', "\"\"");
     format!("{column} : \"{escaped}\"")
+}
+
+#[cfg(test)]
+mod saved_query_measurements {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn saved_query_materialization_measurement() {
+        let db = Db::open_in_memory().unwrap();
+        let mut conn = db.lock();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sources (id, name, kind) VALUES (1, 'Demo', 'ad')",
+            [],
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        {
+            let mut insert = tx.prepare("INSERT INTO users (object_guid, source_id, display_name, sort_key, updated_at, email) VALUES (?1, 1, ?2, ?3, 0, 'demo@example.invalid')").unwrap();
+            for i in 0..5002 {
+                let id = format!("g{i:04}");
+                let name = format!("Name {:04}", i / 3);
+                insert
+                    .execute(rusqlite::params![id, name, name.to_lowercase()])
+                    .unwrap();
+                ids.push(id);
+            }
+        }
+        tx.commit().unwrap();
+        ids.extend(["g0001".into(), "absent".into()]);
+        // Previous implementation, retained only to compare allocation and timing
+        // against the same SQLite schema and identical synthetic selection.
+        let previous = || {
+            let mut result = Vec::with_capacity(ids.len());
+            for chunk in ids.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE users.object_guid IN ({placeholders}) ORDER BY users.sort_key");
+                let args: Vec<SqlValue> =
+                    chunk.iter().map(|id| SqlValue::Text(id.clone())).collect();
+                result.extend(query(&conn, &sql, &args).unwrap());
+            }
+            result.sort_by(|a, b| {
+                let na = a.display_name.as_deref().unwrap_or_default();
+                let nb = b.display_name.as_deref().unwrap_or_default();
+                name_group(na)
+                    .cmp(&name_group(nb))
+                    .then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
+            });
+            result.len()
+        };
+        let current = || {
+            let json = encode_saved_ids(&ids).unwrap();
+            Db::by_ids(&conn, &json, &SearchParams::default(), 300, 4700).unwrap()
+        };
+        assert_eq!(previous(), 5003);
+        let page = current();
+        assert_eq!(page.total, 5002);
+        assert_eq!(page.items.len(), 300);
+        let mut old_times = Vec::new();
+        let mut new_times = Vec::new();
+        for _ in 0..3 {
+            let now = Instant::now();
+            assert_eq!(previous(), 5003);
+            old_times.push(now.elapsed());
+            let now = Instant::now();
+            assert_eq!(current().items.len(), 300);
+            new_times.push(now.elapsed());
+        }
+        old_times.sort();
+        new_times.sort();
+        // Timing is informational, not a flaky test threshold.
+        println!("Saved page (5002 synthetic rows): previous materialized 5003, median {:?}; current materialized 300, median {:?}", old_times[1], new_times[1]);
+    }
 }

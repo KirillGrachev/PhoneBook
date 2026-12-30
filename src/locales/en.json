@@ -181,6 +181,8 @@
   "errors": {
     "CONFIG_ERROR": "Configuration error: {{details}}",
     "VALIDATION": "Check the input: {{details}}",
+    "FAVORITES_TOO_LARGE": "Saved contacts exceed the 1 MiB request limit.",
+    "FAVORITES_CHANGED": "Saved contacts changed while loading. Retry the search.",
     "LDAP_UNREACHABLE": "Directory server unreachable: {{details}}",
     "LDAP_TIMEOUT": "Directory server did not respond in time. Check the address and network (VPN) availability.",
     "LDAP_AUTH": "Authentication failed: {{details}}",
@@ -191,6 +193,8 @@
     "INTERNAL": "Internal error: {{details}}",
     "CONFIG_ERROR_en": "Configuration error",
     "VALIDATION_en": "Invalid input",
+    "FAVORITES_TOO_LARGE_en": "Saved contacts exceed the 1 MiB request limit.",
+    "FAVORITES_CHANGED_en": "Saved contacts changed while loading. Retry the search.",
     "LDAP_UNREACHABLE_en": "Directory server unreachable",
     "LDAP_AUTH_en": "Authentication failed",
     "LDAP_TLS_en": "TLS error",

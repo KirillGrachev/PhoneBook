@@ -325,6 +325,194 @@ fn ids_selection_respects_limit_and_offset() {
 }
 
 #[test]
+fn saved_ids_are_a_bounded_stable_set_across_pages() {
+    let db = Db::open_in_memory().unwrap();
+    let mut records: Vec<_> = (0..1002)
+        .map(|index| {
+            record(
+                &format!("saved-{index:04}"),
+                "Demo",
+                "Same name",
+                "Team",
+                "00",
+            )
+        })
+        .collect();
+    records[1001].email = None;
+    records[1001].ip_phone = None;
+    records[1001].phone_external = None;
+    db.replace_org_users("Demo", &records).unwrap();
+    let mut ids: Vec<_> = records
+        .iter()
+        .rev()
+        .map(|record| record.object_guid.clone())
+        .collect();
+    ids.extend(["saved-0000".into(), "absent".into()]);
+    let search = |offset, limit, hide_empty| {
+        db.search(SearchParams {
+            ids: Some(ids.clone()),
+            offset: Some(offset),
+            limit: Some(limit),
+            hide_empty,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let first = search(0, 1000, false);
+    let last = search(1000, 1000, false);
+    assert_eq!(first.total, 1002);
+    assert_eq!(last.total, 1002);
+    assert_eq!(first.items.len(), 1000);
+    assert_eq!(last.items.len(), 2);
+    assert_eq!(first.items[0].object_guid, "saved-0000");
+    assert_eq!(first.items[999].object_guid, "saved-0999");
+    assert_eq!(last.items[0].object_guid, "saved-1000");
+    assert_eq!(last.items[1].object_guid, "saved-1001");
+    let filtered = search(1000, 1000, true);
+    assert_eq!(filtered.total, 1001);
+    assert_eq!(filtered.items.len(), 1);
+    assert_eq!(filtered.items[0].object_guid, "saved-1000");
+    assert!(search(1002, 300, false).items.is_empty());
+    let empty = db
+        .search(SearchParams {
+            ids: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(empty.total, 0);
+    assert!(empty.items.is_empty());
+    assert!(db
+        .search(SearchParams {
+            ids: Some(vec!["x".repeat(MAX_SAVED_SELECTION_BYTES)]),
+            ..Default::default()
+        })
+        .is_err());
+    assert_eq!(first.directory_generation, last.directory_generation);
+    assert!(first.directory_generation.is_some());
+    // Same-size metadata updates change the snapshot version as well.
+    let before_change = search(1000, 300, false);
+    records[1000].email = Some("changed@example.invalid".into());
+    records[1000].usn_changed = Some(2);
+    db.merge_org_users("Demo", std::slice::from_ref(&records[1000]))
+        .unwrap();
+    let after_change = search(1000, 300, false);
+    assert_eq!(before_change.total, after_change.total);
+    assert_ne!(
+        before_change.directory_generation,
+        after_change.directory_generation
+    );
+    assert_eq!(
+        after_change.items[0].email.as_deref(),
+        Some("changed@example.invalid")
+    );
+    // Previously cached short page must not survive a committed source update.
+    let warm = search(1000, 300, false);
+    assert_eq!(warm.total, 1002);
+    records.pop();
+    db.replace_org_users("Demo", &records).unwrap();
+    let refreshed = search(1000, 300, false);
+    assert_eq!(refreshed.total, 1001);
+    assert_eq!(refreshed.items.len(), 1);
+}
+
+#[test]
+fn saved_ids_support_valid_large_sets_and_exact_utf8_budget() {
+    let db = Db::open_in_memory().unwrap();
+    let records: Vec<_> = (0..5002)
+        .map(|index| {
+            record(
+                &format!("saved-{index:04}"),
+                "Demo",
+                "Same name",
+                "Team",
+                "00",
+            )
+        })
+        .collect();
+    db.replace_org_users("Demo", &records).unwrap();
+    let ids = records
+        .iter()
+        .rev()
+        .map(|record| record.object_guid.clone())
+        .collect();
+    let page = db
+        .search(SearchParams {
+            ids: Some(ids),
+            limit: Some(300),
+            offset: Some(5000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 5002);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|row| row.object_guid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["saved-5000", "saved-5001"]
+    );
+    // Exactly 1 MiB is allowed, but JSON escape expansion is counted too.
+    let exact = db
+        .search(SearchParams {
+            ids: Some(vec!["x".repeat(MAX_SAVED_SELECTION_BYTES - 4)]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(exact.total, 0);
+    for oversized in [
+        "\u{0410}".repeat(MAX_SAVED_SELECTION_BYTES / 2),
+        "\0".repeat(MAX_SAVED_SELECTION_BYTES / 5),
+    ] {
+        assert!(db
+            .search(SearchParams {
+                ids: Some(vec![oversized]),
+                ..Default::default()
+            })
+            .is_err());
+    }
+}
+
+#[test]
+fn saved_ids_preserve_russian_first_order_and_deterministic_ties() {
+    let db = Db::open_in_memory().unwrap();
+    let mut records = vec![
+        record("yo", "Demo", "\u{0401}lka", "Team", "00"),
+        record("a2", "Demo", "\u{0410}nna", "Team", "00"),
+        record("a1", "Demo", "\u{0430}nna", "Team", "00"),
+        record("ya", "Demo", "\u{042f}na", "Team", "00"),
+        record("latin", "Demo", "Alice", "Team", "00"),
+        record("rare", "Demo", "\u{0400}lena", "Team", "00"),
+        record("empty", "Demo", "", "Team", "00"),
+    ];
+    records[6].sam_account_name = Some("Fallback name".into());
+    db.replace_org_users("Demo", &records).unwrap();
+    let ids = records
+        .iter()
+        .rev()
+        .map(|record| record.object_guid.clone())
+        .collect();
+    let page = db
+        .search(SearchParams {
+            ids: Some(ids),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|row| row.object_guid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a1", "a2", "ya", "yo", "empty", "latin", "rare"]
+    );
+    // The UI can display the account fallback, but native ordering historically
+    // uses the raw display name. It must not move this contact into another page.
+    assert_eq!(
+        page.items[4].sam_account_name.as_deref(),
+        Some("Fallback name")
+    );
+}
+
+#[test]
 fn by_ids_selection() {
     let db = sample_db();
     let picked = db

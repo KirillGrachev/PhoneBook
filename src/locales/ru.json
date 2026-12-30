@@ -183,6 +183,8 @@
   "errors": {
     "CONFIG_ERROR": "Ошибка конфигурации: {{details}}",
     "VALIDATION": "Проверьте введённые данные: {{details}}",
+    "FAVORITES_TOO_LARGE": "Список избранных контактов превышает лимит запроса 1 МиБ.",
+    "FAVORITES_CHANGED": "Список избранных контактов изменился во время загрузки. Повторите поиск.",
     "LDAP_UNREACHABLE": "Сервер каталога недоступен: {{details}}",
     "LDAP_TIMEOUT": "Сервер каталога не ответил вовремя. Проверьте адрес и доступность сети (VPN).",
     "LDAP_AUTH": "Отказано в авторизации: {{details}}",
@@ -193,6 +195,8 @@
     "INTERNAL": "Внутренняя ошибка: {{details}}",
     "CONFIG_ERROR_en": "Configuration error",
     "VALIDATION_en": "Invalid input",
+    "FAVORITES_TOO_LARGE_en": "Saved contacts exceed the 1 MiB request limit.",
+    "FAVORITES_CHANGED_en": "Saved contacts changed while loading. Retry the search.",
     "LDAP_UNREACHABLE_en": "Directory server unreachable",
     "LDAP_AUTH_en": "Authentication failed",
     "LDAP_TLS_en": "TLS error",

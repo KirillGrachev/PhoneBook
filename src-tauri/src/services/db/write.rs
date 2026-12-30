@@ -88,8 +88,8 @@ impl Db {
             upsert_sync_meta(&tx, source_id, users.len(), None, true)?;
         }
         tx.commit()?;
-        conn.execute_batch("PRAGMA optimize;")?;
         self.invalidate_search_cache();
+        conn.execute_batch("PRAGMA optimize;")?;
         drop(conn);
         self.flush()?;
         Ok(users.len())
@@ -119,8 +119,8 @@ impl Db {
             cleanup_orphans(&tx)?;
         }
         tx.commit()?;
-        conn.execute_batch("PRAGMA optimize;")?;
         self.invalidate_search_cache();
+        conn.execute_batch("PRAGMA optimize;")?;
         drop(conn);
         self.flush()?;
         Ok(total)
@@ -212,8 +212,8 @@ impl Db {
             upsert_sync_meta(&tx, source_id, users.len(), max_usn(users), true)?;
         }
         tx.commit()?;
-        conn.execute_batch("PRAGMA optimize;")?;
         self.invalidate_search_cache();
+        conn.execute_batch("PRAGMA optimize;")?;
         drop(conn);
         if flush {
             // The cache changed — the container on disk must stay current.

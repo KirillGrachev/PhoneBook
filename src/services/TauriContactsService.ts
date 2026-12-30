@@ -4,11 +4,8 @@ import type { EmployeeDto, SearchParamsDto } from '@/api/contracts';
 import type { Contact } from '@/types';
 import { useAppStore } from '@/store/useAppStore';
 
-import { ContactSearchEngine } from './ContactSearchEngine';
+import { favoriteResultsChanged, normalizeSavedIds, searchFavoriteSet } from './favoriteContacts';
 import type { ContactsPage, ContactsQuery, ContactsService } from './ContactsService';
-
-/** Search over favorites: the set is small, we filter on the client. */
-const localSearch = new ContactSearchEngine();
 
 /** Monotonic request id: the backend discards stale searches. */
 let nextSearchRequestId = 0;
@@ -54,33 +51,25 @@ export function mapEmployeeToContact(employee: EmployeeDto): Contact {
 export class TauriContactsService implements ContactsService {
   async search(query: ContactsQuery): Promise<ContactsPage> {
     if (query.activeTab === 'local') {
-      const ids = query.savedIds ?? [];
-      if (ids.length === 0) {
-        return { contacts: [], total: 0 };
-      }
-      // We take the whole favorite set (ids is limited by the command layer),
-      // then apply text search and only then the page.
-      const page = await contactsApi.search({
-        ids,
-        limit: ids.length,
-        offset: 0,
-        hideEmpty: false,
-        requestId: nextRequestId(),
-      });
-      let contacts = page.items.map(mapEmployeeToContact);
+      const savedIds = query.savedIds ?? [];
+      if (savedIds.length === 0) return { contacts: [], total: 0 };
       const text = query.search?.trim();
+      const offset = query.offset ?? 0;
+      const hideEmpty = query.hideEmpty ?? true;
+      const limit = query.limit && query.limit > 0 ? query.limit : 300;
       if (text) {
-        contacts = contacts.filter((contact) => localSearch.match(contact, text));
-      }
-      if (query.hideEmpty !== false) {
-        contacts = contacts.filter(
-          (contact) => contact.email || contact.mobilePhone || contact.ipPhone || contact.fullIpPhone,
+        // Normalize the unchanged IDs once per streaming scan, not per page.
+        return searchFavoriteSet(
+          (ids, hideEmpty, offset, limit) => this.fetchSavedPage(ids, hideEmpty, offset, limit),
+          savedIds,
+          hideEmpty,
+          text,
+          offset,
+          limit,
+          query.signal,
         );
       }
-      const total = contacts.length;
-      const offset = query.offset ?? 0;
-      const limit = query.limit && query.limit > 0 ? query.limit : total;
-      return { contacts: contacts.slice(offset, offset + limit), total };
+      return this.fetchSavedPage(normalizeSavedIds(savedIds), hideEmpty, offset, limit);
     }
 
     const params: SearchParamsDto = {
@@ -122,6 +111,24 @@ export class TauriContactsService implements ContactsService {
 
     const page = await contactsApi.search(params);
     return { contacts: page.items.map(mapEmployeeToContact), total: page.total };
+  }
+
+  /** Internal exact page; callers have already validated the unchanged ID set. */
+  private async fetchSavedPage(
+    ids: string[],
+    hideEmpty: boolean,
+    offset: number,
+    limit: number,
+  ): Promise<ContactsPage> {
+    // Exact selections already have a stable SQL page and count. Do not use
+    // a global stale-search id: a different query must not replace this page.
+    const page = await contactsApi.search({ ids, limit, offset, hideEmpty });
+    if (!page.directoryGeneration) throw favoriteResultsChanged();
+    return {
+      contacts: page.items.map(mapEmployeeToContact),
+      total: page.total,
+      directoryGeneration: page.directoryGeneration,
+    };
   }
 
   async getById(id: string): Promise<Contact> {
