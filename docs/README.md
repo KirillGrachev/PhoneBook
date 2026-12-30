@@ -15,12 +15,9 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="screenshots/home-dark.png">
-    <img src="screenshots/home-light.png" alt="KMAruda PhoneBook: employee profile, contact details, QR vCard and contact list" width="100%">
-  </picture>
+  <img src="screenshots/product-demo.gif" alt="KMAruda PhoneBook: contact search and employee profile" width="100%">
   <br>
-  <sub>Search, employee profile and QR vCard in a single window.</sub>
+  <sub>Search and contact details using fictional demo data. <a href="screenshots/product-demo-still.png">View still screenshot.</a></sub>
 </p>
 
 The application is a **Windows-first desktop app** built with Tauri 2: a
@@ -127,7 +124,7 @@ cargo test --release --manifest-path src-tauri/Cargo.toml search_load_benchmark 
 | `src-tauri/src/services/db` | SQLite cache, FTS/trigrams and encryption |
 | `src-tauri/xml` | Standalone Yealink XML parser shared with the fuzzer |
 | `src-tauri/fuzz` | cargo-fuzz target and seed corpus |
-| `docs/screenshots` | Current light/dark screenshots used by this README |
+| `docs/screenshots` | Product demo and reference screenshots |
 | `docs` | Contributing, deployment, release template, security, conduct and signing notes |
 
 ## Documentation
