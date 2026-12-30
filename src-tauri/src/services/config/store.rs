@@ -112,15 +112,11 @@ impl ConfigStore {
             return Ok(AppConfig::default());
         };
         let plain = if crypto::is_encrypted(&bytes) {
-            match crypto::config_key(path)
-                .map(Zeroizing::new)
-                .and_then(|key| crypto::decrypt(&bytes, &key))
-            {
+            match crypto::config_key(path).and_then(|key| crypto::decrypt(&bytes, &key)) {
                 Ok(plain) => Zeroizing::new(plain),
                 Err(primary_err) => {
                     // Try legacy key for migration.
                     match crypto::legacy_config_key(path)
-                        .map(Zeroizing::new)
                         .and_then(|key| crypto::decrypt(&bytes, &key))
                     {
                         Ok(plain) => {
@@ -275,7 +271,7 @@ impl ConfigStore {
             serde_json::to_vec_pretty(&disk)
                 .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))?,
         );
-        let key = Zeroizing::new(crypto::config_key(path)?);
+        let key = crypto::config_key(path)?;
         let encrypted = crypto::encrypt(&json, &key)?;
         let tmp = Self::temp_name(path)?;
         let result = (|| -> Result<(), AppError> {
@@ -377,7 +373,7 @@ impl ConfigStore {
     pub fn password_for_diagnostic(
         dir: &Path,
         org: LdapOrgInput,
-    ) -> Result<Option<String>, AppError> {
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
         let requested = validate_orgs(vec![org])?.remove(0);
         Self::password_for_saved_identity(dir, &requested)
     }
@@ -385,7 +381,7 @@ impl ConfigStore {
     pub fn password_for_saved_identity(
         dir: &Path,
         requested: &LdapOrgConfig,
-    ) -> Result<Option<String>, AppError> {
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
         let _guard = CONFIG_CREDENTIAL_LOCK
             .lock()
             .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
@@ -404,7 +400,7 @@ impl ConfigStore {
             let entry = keyring::Entry::new(KEYRING_SERVICE, user)
                 .map_err(|_| AppError::Config("Credential store unavailable".into()))?;
             match entry.get_password() {
-                Ok(password) => Ok(Some(password)),
+                Ok(password) => Ok(Some(Zeroizing::new(password))),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(_) => Err(AppError::Config("Credential store unavailable".into())),
             }
@@ -416,7 +412,7 @@ impl ConfigStore {
     pub fn set_password_for_connection(
         dir: &Path,
         organization: &str,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
         org: Option<LdapOrgInput>,
     ) -> Result<(), AppError> {
         let _guard = CONFIG_CREDENTIAL_LOCK
@@ -444,9 +440,8 @@ impl ConfigStore {
                     "LDAP connection identity does not match".into(),
                 ));
             }
-            let secret = Zeroizing::new(password);
             Self::entry(&saved)?
-                .set_password(&secret)
+                .set_password(&password)
                 .map_err(|_| AppError::Config("Could not save the LDAP password".into()))?;
         } else {
             // Clear for the persisted connection, even if the UI has a rejected
@@ -523,8 +518,8 @@ fn credential_user(connection: &LdapOrgConfig) -> String {
 
 fn read_bound_password(
     connection: &LdapOrgConfig,
-    mut read: impl FnMut(&str) -> Result<Option<String>, AppError>,
-) -> Result<Option<String>, AppError> {
+    mut read: impl FnMut(&str) -> Result<Option<Zeroizing<String>>, AppError>,
+) -> Result<Option<Zeroizing<String>>, AppError> {
     // Never fall back to a legacy name-only key. A configured simple bind
     // must not silently become anonymous after the security upgrade.
     match read(&credential_user(connection))? {
@@ -681,15 +676,19 @@ mod tests {
             (legacy.clone(), "legacy-fixture".to_string()),
         ]);
         assert_eq!(
-            read_bound_password(&saved, |key| Ok(store.get(key).cloned()))
-                .unwrap()
-                .as_deref(),
+            read_bound_password(&saved, |key| Ok(store
+                .get(key)
+                .cloned()
+                .map(Zeroizing::new)))
+            .unwrap()
+            .as_ref()
+            .map(|value| value.as_str()),
             Some("bound-fixture")
         );
         let mut seen = Vec::new();
         assert!(read_bound_password(&changed, |key| {
             seen.push(key.to_owned());
-            Ok(store.get(key).cloned())
+            Ok(store.get(key).cloned().map(Zeroizing::new))
         })
         .is_err());
         assert_eq!(seen, vec![credential_user(&changed)]);
@@ -727,7 +726,7 @@ mod tests {
         assert!(ConfigStore::set_password_for_connection(
             &dir,
             &changed.organization,
-            Some("synthetic-password".into()),
+            Some(Zeroizing::new("synthetic-password".into())),
             Some(request)
         )
         .is_err());

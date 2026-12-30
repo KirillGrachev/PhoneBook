@@ -339,71 +339,74 @@ impl SyncManager {
         };
         let filter = ldap::user_filter_since(since);
 
-        let saved_connection = org.clone();
-        let config_dir = state.config_dir.clone();
-        let password = match tokio::task::spawn_blocking(move || {
-            ConfigStore::password_for_saved_identity(&config_dir, &saved_connection)
-        })
-        .await
-        {
-            Ok(Ok(password)) => password,
-            Ok(Err(error)) => {
-                report_failure(app, db, &name, &error).await;
-                self.set_org_running(&name, false);
-                return;
-            }
-            Err(error) => {
-                let error = AppError::Internal(format!("keyring: {error}"));
-                report_failure(app, db, &name, &error).await;
-                self.set_org_running(&name, false);
-                return;
-            }
-        };
-        let credentials = DirectoryCredentials {
-            ldap_url: org.ldap_url.as_str(),
-            base_dn: org.base_dn.as_str(),
-            bind_dn: org.bind_dn.as_deref(),
-            password: password.as_deref(),
-            use_start_tls: org.use_start_tls,
-            allow_invalid_tls: org.allow_invalid_tls,
-            use_integrated_auth: org.use_integrated_auth,
-            connect_timeout_secs: u64::from(connect_timeout_secs),
-            operation_timeout_secs: u64::from(operation_timeout_secs),
-        };
-
-        // A transient DC reset should not discard the whole organization:
-        // retry the complete fetch with a short exponential backoff. The
-        // cache is only written after a successful fetch, so an interrupted
-        // attempt cannot leave partial rows.
-        let mut attempt = 0u32;
-        let fetched = loop {
-            let progress_app = app.clone();
-            let progress_org = name.clone();
-            let result = ldap::fetch_users(credentials.clone(), &filter, move |count| {
-                emit(
-                    &progress_app,
-                    SyncEvent::Progress {
-                        organization: progress_org.clone(),
-                        fetched: count,
-                    },
-                );
+        // Own the password only while LDAP fetch/retry is active.
+        let fetched = {
+            let saved_connection = org.clone();
+            let config_dir = state.config_dir.clone();
+            let password = match tokio::task::spawn_blocking(move || {
+                ConfigStore::password_for_saved_identity(&config_dir, &saved_connection)
             })
-            .await;
-
-            match result {
-                Err(error) if attempt < 2 && is_transient_ldap_error(&error) => {
-                    attempt += 1;
-                    let delay = Duration::from_millis(500 * 2u64.pow(attempt));
-                    warn!(
-                        organization = %name,
-                        attempt,
-                        delay_ms = delay.as_millis() as u64,
-                        error = %error,
-                        "временная ошибка LDAP — повторяю выборку"
-                    );
-                    tokio::time::sleep(delay).await;
+            .await
+            {
+                Ok(Ok(password)) => password,
+                Ok(Err(error)) => {
+                    report_failure(app, db, &name, &error).await;
+                    self.set_org_running(&name, false);
+                    return;
                 }
-                other => break other,
+                Err(error) => {
+                    let error = AppError::Internal(format!("keyring: {error}"));
+                    report_failure(app, db, &name, &error).await;
+                    self.set_org_running(&name, false);
+                    return;
+                }
+            };
+            let credentials = DirectoryCredentials {
+                ldap_url: org.ldap_url.as_str(),
+                base_dn: org.base_dn.as_str(),
+                bind_dn: org.bind_dn.as_deref(),
+                password: password.as_ref().map(|value| value.as_str()),
+                use_start_tls: org.use_start_tls,
+                allow_invalid_tls: org.allow_invalid_tls,
+                use_integrated_auth: org.use_integrated_auth,
+                connect_timeout_secs: u64::from(connect_timeout_secs),
+                operation_timeout_secs: u64::from(operation_timeout_secs),
+            };
+
+            // A transient DC reset should not discard the whole organization:
+            // retry the complete fetch with a short exponential backoff. The
+            // cache is only written after a successful fetch, so an interrupted
+            // attempt cannot leave partial rows.
+            let mut attempt = 0u32;
+            loop {
+                let progress_app = app.clone();
+                let progress_org = name.clone();
+                let result = ldap::fetch_users(credentials.clone(), &filter, move |count| {
+                    emit(
+                        &progress_app,
+                        SyncEvent::Progress {
+                            organization: progress_org.clone(),
+                            fetched: count,
+                        },
+                    );
+                })
+                .await;
+
+                match result {
+                    Err(error) if attempt < 2 && is_transient_ldap_error(&error) => {
+                        attempt += 1;
+                        let delay = Duration::from_millis(500 * 2u64.pow(attempt));
+                        warn!(
+                            organization = %name,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %error,
+                            "временная ошибка LDAP — повторяю выборку"
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                    other => break other,
+                }
             }
         };
 

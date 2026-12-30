@@ -244,7 +244,9 @@ pub(super) async fn bind(
 
     let (Some(bind_dn), Some(password)) = (
         credentials.bind_dn.and_then(non_empty),
-        credentials.password.and_then(non_empty),
+        credentials
+            .password
+            .filter(|value| !value.trim().is_empty()),
     ) else {
         debug!("LDAP: анонимный bind");
         return Ok(0);

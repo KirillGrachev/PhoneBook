@@ -34,7 +34,7 @@ pub(super) const USER_ATTRIBUTES: &[&str] = &[
 ];
 
 /// Organization catalog connection parameters.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DirectoryCredentials<'a> {
     pub ldap_url: &'a str,
     pub base_dn: &'a str,
@@ -47,6 +47,21 @@ pub struct DirectoryCredentials<'a> {
     pub connect_timeout_secs: u64,
     /// Timeout for one LDAP operation/page.
     pub operation_timeout_secs: u64,
+}
+
+impl std::fmt::Debug for DirectoryCredentials<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DirectoryCredentials")
+            .field("has_bind_dn", &self.bind_dn.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("use_start_tls", &self.use_start_tls)
+            .field("allow_invalid_tls", &self.allow_invalid_tls)
+            .field("use_integrated_auth", &self.use_integrated_auth)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("operation_timeout_secs", &self.operation_timeout_secs)
+            .finish()
+    }
 }
 
 impl DirectoryCredentials<'_> {
@@ -115,4 +130,34 @@ pub struct ConnectionTest {
     pub sample_names: Vec<String>,
     /// `true` if there are more employees than shown in `sample_names`.
     pub sample_is_truncated: bool,
+}
+
+#[cfg(test)]
+mod credential_debug_tests {
+    use super::*;
+
+    #[test]
+    fn credential_debug_excludes_secrets_and_directory_identity() {
+        let credentials = DirectoryCredentials {
+            ldap_url: "ldaps://fixture.invalid",
+            base_dn: "DC=fixture-base",
+            bind_dn: Some("CN=fixture-account"),
+            password: Some("fixture-secret-not-for-logs"),
+            use_start_tls: false,
+            allow_invalid_tls: false,
+            use_integrated_auth: false,
+            connect_timeout_secs: 15,
+            operation_timeout_secs: 30,
+        };
+        let debug = format!("{credentials:?}");
+        for sensitive in [
+            credentials.ldap_url,
+            credentials.base_dn,
+            credentials.bind_dn.unwrap(),
+            credentials.password.unwrap(),
+        ] {
+            assert!(!debug.contains(sensitive));
+        }
+        assert!(debug.contains("has_password: true"));
+    }
 }
