@@ -1,46 +1,70 @@
 import { invokeCommand, isTauri } from '@/api/backend';
 
+type LogFields = Record<string, boolean | number>;
+
+/** Only event-specific flags/counts can enter the local diagnostic log. */
+const EVENT_FIELDS = {
+  copy: ['length'],
+  navigate: ['hasValue'],
+  write: ['hasEmail', 'prompt', 'manual', 'remember'],
+  'open-external': ['isTrueconf', 'ok'],
+  'action-request': ['isTrueconf'],
+  favorite: ['saved'],
+  trueconf: ['requested'],
+  vcard: ['preferExternalPhone', 'hasIpPhone', 'hasExternalPhone', 'mock'],
+  sync: ['manual'],
+  dedup: ['groups', 'removable', 'removed'],
+} as const;
+
+type DevLogScope = keyof typeof EVENT_FIELDS;
+const COUNT_FIELDS: ReadonlySet<string> = new Set(['length', 'groups', 'removable', 'removed']);
+
 /**
- * Dev logging of user actions and key application steps.
- *
- * Writes to the webview console only in the dev build (`import.meta.env.DEV`),
- * and in the desktop it additionally duplicates the record to the terminal where
- * `npm run tauri dev`: the Rust command `dev_log` prints it through tracing
- * into the process stdout. The condition is constant, so in the prod build Vite
- * removes the calls together with their arguments (dead code elimination).
- * The single entry point for `console.log` in the app — the lint rule
- * no-console is disabled selectively.
+ * Diagnostics retain operations and counts, never employee names, identifiers,
+ * directory attributes, target URLs or free-form backend errors. Desktop
+ * events go into the local file log also in release builds.
  */
-/** Writing a frontend error to the Rust file log (no console in release). */
-export function logFrontend(level: 'error' | 'warn' | 'info' | 'debug', scope: string, message: string): void {
-  if (!isTauri()) {
+export function devLog(scope: DevLogScope, details: LogFields): void {
+  if (!Object.hasOwn(EVENT_FIELDS, scope)) {
     return;
   }
-  void invokeCommand<void>('frontend_log', { level, scope, message }).catch(() => {});
-}
+  const safe: LogFields = {};
+  for (const key of EVENT_FIELDS[scope]) {
+    const value = details[key];
+    if (COUNT_FIELDS.has(key)) {
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+        safe[key] = value;
+      }
+    } else if (typeof value === 'boolean') {
+      safe[key] = value;
+    }
+  }
 
-export function devLog(scope: string, ...args: unknown[]): void {
-  const message = args.map(argToText).join(' ');
   if (import.meta.env.DEV) {
     // eslint-disable-next-line no-console -- centralized dev log
-    console.log(`[phonebook:${scope}]`, ...args);
+    console.log(`[phonebook:${scope}]`, safe);
   }
-
   if (isTauri()) {
-    // Fire-and-forget: actions are written to the file log even in the release build.
-    invokeCommand<void>('frontend_log', { level: 'info', scope, message }).catch(() => {});
+    void invokeCommand<void>('frontend_log', { level: 'info', scope, message: JSON.stringify(safe) }).catch(() => {});
   }
 }
 
-/** Serialization of an arbitrary `devLog` argument into terminal text. */
-function argToText(value: unknown): string {
-  if (typeof value === 'string') {
-    return value;
+const FRONTEND_EVENTS = {
+  'error-boundary': ['render-error'],
+  titlebar: ['isMaximized', 'onResized', 'window-action'],
+} as const;
+
+/** Keep error event codes, not raw errors/component stacks that may contain personal data. */
+export function logFrontend(
+  level: 'error' | 'warn' | 'info' | 'debug',
+  scope: keyof typeof FRONTEND_EVENTS,
+  event: (typeof FRONTEND_EVENTS)[keyof typeof FRONTEND_EVENTS][number],
+): void {
+  if (!isTauri() || !Object.hasOwn(FRONTEND_EVENTS, scope)) {
+    return;
   }
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    // Circular references and other non-serializable values - plain String().
-    return String(value);
+  if (!(FRONTEND_EVENTS[scope] as readonly string[]).includes(event)) {
+    return;
   }
+  void invokeCommand<void>('frontend_log', { level, scope, message: event }).catch(() => {});
 }

@@ -66,6 +66,7 @@ describe('buildConfigPatch', () => {
     expect(patch.ldapOperationTimeoutSecs).toBe(45);
     expect(patch.externalPhonebookPath).toBe('C:\\PhoneBook\\yealink.xml');
     expect(patch.externalPhonebookPaths).toEqual(['C:\\PhoneBook\\yealink.xml', 'C:\\PhoneBook\\office.xml']);
+    // buildConfigPatch preserves allowInvalidTls and externalPhonebookEnabled for export.
     expect(patch.externalPhonebookEnabled).toBe(true);
     expect(patch.externalPhonebookIntervals).toEqual({ 'C:\\PhoneBook\\yealink.xml': 24 });
     expect(patch.orgGroups).toHaveLength(1);
@@ -83,7 +84,13 @@ describe('parseConfigFileContent', () => {
     const content = renderConfigFile(buildConfigPatch(sampleConfig()));
     const dto = parseConfigFileContent(content, errorMessage);
     expect(dto.theme).toBe('dark');
-    expect(dto.externalPhonebookEnabled).toBe(true);
+    // Import sanitizes insecure settings: externalPhonebookEnabled is forced to false.
+    expect(dto.externalPhonebookEnabled).toBe(false);
+    // Import sanitizes insecure settings: allowInvalidTls is forced to false.
+    expect(dto.ldapConfigs[0].allowInvalidTls).toBe(false);
+    // External paths are preserved even though the feature is disabled on import.
+    expect(dto.externalPhonebookPath).toBe('C:\\PhoneBook\\yealink.xml');
+    expect(dto.externalPhonebookPaths).toEqual(['C:\\PhoneBook\\yealink.xml', 'C:\\PhoneBook\\office.xml']);
     expect(dto.ldapConfigs[0].hasPassword).toBe(false);
     expect(dto.orgGroups[0].name).toBe('Холдинг');
   });

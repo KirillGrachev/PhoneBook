@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use tauri::State;
 
 use crate::error::AppError;
-use crate::services::db::{DuplicatesPreview, Employee, SearchPage, SearchParams};
+use crate::services::db::{DuplicatesPreview, Employee, SearchPage, SearchParams, PHOTO_MAX_BYTES};
 use crate::state::AppState;
 
 use super::run_blocking;
@@ -119,15 +119,22 @@ pub async fn get_contact_photo(
     let db = state.db.clone();
     run_blocking(move || {
         let bytes = db.get_photo(&id)?;
-        Ok(bytes.and_then(|bytes| {
-            let mime = sniff_image_mime(&bytes)?;
-            Some(format!(
-                "data:{mime};base64,{}",
-                crate::services::base64::encode(&bytes)
-            ))
-        }))
+        Ok(bytes.as_ref().and_then(|b| encode_contact_photo(b)))
     })
     .await
+}
+
+/// Encodes raw image bytes into a `data:` URL, returning `None` when the payload
+/// is empty, has an unknown MIME type, or exceeds [`PHOTO_MAX_BYTES`].
+fn encode_contact_photo(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > PHOTO_MAX_BYTES {
+        return None;
+    }
+    let mime = sniff_image_mime(bytes)?;
+    Some(format!(
+        "data:{mime};base64,{}",
+        crate::services::base64::encode(bytes)
+    ))
 }
 
 /// Detects the image MIME type from magic bytes; `None` for unknown payloads.
@@ -174,4 +181,71 @@ pub async fn preview_duplicate_contacts(
 pub async fn deduplicate_contacts(state: State<'_, AppState>) -> Result<usize, AppError> {
     let db = state.db.clone();
     run_blocking(move || db.deduplicate()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_contact_photo_empty_returns_none() {
+        assert_eq!(encode_contact_photo(&[]), None);
+    }
+
+    #[test]
+    fn encode_contact_photo_unknown_mime_returns_none() {
+        let bytes = b"not an image at all";
+        assert_eq!(encode_contact_photo(bytes), None);
+    }
+
+    #[test]
+    fn encode_contact_photo_oversized_returns_none() {
+        // Build a JPEG-magic payload that exceeds the 2 MiB cap.
+        let mut bytes = vec![0xFF, 0xD8, 0xFF];
+        bytes.resize(PHOTO_MAX_BYTES + 1, 0);
+        assert_eq!(encode_contact_photo(&bytes), None);
+    }
+
+    #[test]
+    fn encode_contact_photo_jpeg_at_cap_succeeds() {
+        // JPEG magic + padding to exactly the cap.
+        let mut bytes = vec![0xFF, 0xD8, 0xFF];
+        bytes.resize(PHOTO_MAX_BYTES, 0);
+        let result = encode_contact_photo(&bytes);
+        assert!(result.is_some());
+        let url = result.unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[test]
+    fn encode_contact_photo_png_normal_size() {
+        // Minimal PNG-like magic bytes followed by some data.
+        let mut bytes = vec![0x89, 0x50, 0x4E, 0x47];
+        bytes.extend_from_slice(&[0x0D, 0x0A, 0x1A, 0x0A]); // PNG header remainder
+        bytes.extend_from_slice(b"fake-png-data");
+        let result = encode_contact_photo(&bytes);
+        assert!(result.is_some());
+        let url = result.unwrap();
+        assert!(url.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn encode_contact_photo_gif_normal_size() {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(b"\x00\x00");
+        let result = encode_contact_photo(&bytes);
+        assert!(result.is_some());
+        let url = result.unwrap();
+        assert!(url.starts_with("data:image/gif;base64,"));
+    }
+
+    #[test]
+    fn encode_contact_photo_bmp_normal_size() {
+        let mut bytes = b"BM".to_vec();
+        bytes.extend_from_slice(&[0x00; 20]);
+        let result = encode_contact_photo(&bytes);
+        assert!(result.is_some());
+        let url = result.unwrap();
+        assert!(url.starts_with("data:image/bmp;base64,"));
+    }
 }

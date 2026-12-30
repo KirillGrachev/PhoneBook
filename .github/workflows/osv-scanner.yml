@@ -3,6 +3,8 @@ name: OSV Scanner
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   schedule:
     - cron: '30 6 * * 1'
   workflow_dispatch:
@@ -22,7 +24,7 @@ jobs:
         --lockfile=./package-lock.json
         --lockfile=./src-tauri/Cargo.lock
       fail-on-vuln: true
-      upload-sarif: true
+      upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     permissions:
       actions: read
       contents: read

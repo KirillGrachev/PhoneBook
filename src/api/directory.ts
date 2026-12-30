@@ -68,8 +68,8 @@ export const configApi = {
    * A separate channel for the secret: `null` — remove the saved password.
    * The password never passes through the store/configuration.
    */
-  setPassword: (organization: string, password: string | null): Promise<void> =>
-    invokeCommand<void>('set_ldap_password', { organization, password }),
+  setPassword: (organization: string, password: string | null, org?: LdapOrgInput): Promise<void> =>
+    invokeCommand<void>('set_ldap_password', { organization, password, org }),
 
   /** Exporting organization groups to an exchange file; returns the written file path. */
   exportOrgGroupsFile: (): Promise<string> => invokeCommand<string>('export_org_groups_file'),

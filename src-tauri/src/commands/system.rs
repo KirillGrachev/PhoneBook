@@ -42,7 +42,9 @@ pub fn update_tray_menu(
 ///
 /// Implemented by launching the OS helper directly **without a command shell**,
 /// so shell injections via URL content are impossible; the scheme and characters
-/// additionally validated against an allow-list.
+/// additionally validated against an allow-list. Spawn failures are reported to
+/// the user as a generic message; the raw io::Error (which may contain paths or
+/// handler details) stays in the tracing log only.
 #[tauri::command]
 pub fn open_external(url: String) -> Result<(), AppError> {
     validate_external_url(&url)?;
@@ -54,15 +56,22 @@ pub fn open_external(url: String) -> Result<(), AppError> {
     #[cfg(all(unix, not(target_os = "macos")))]
     let (program, prefix): (&str, Option<&str>) = ("xdg-open", None);
 
+    spawn_external(program, prefix, &url)
+}
+
+fn spawn_external(program: &str, prefix: Option<&str>, url: &str) -> Result<(), AppError> {
     let mut command = std::process::Command::new(program);
     if let Some(prefix) = prefix {
         command.arg(prefix);
     }
-    command.arg(&url);
+    command.arg(url);
 
-    command
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("не удалось открыть ссылку ({program}): {e}")))?;
+    command.spawn().map_err(|e| {
+        // The URL may carry PII (e.g. a mailto address), so it is not logged;
+        // program name and raw error are safe for the log, not for IPC details.
+        error!(target: "system", program, error = %e, "external link handler failed to start");
+        AppError::Internal("не удалось открыть ссылку".into())
+    })?;
     Ok(())
 }
 
@@ -86,6 +95,22 @@ fn validate_external_url(url: &str) -> Result<(), AppError> {
         .or_else(|| url.split_once(':').map(|(scheme, _)| scheme))
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| AppError::Validation("Ссылка без схемы".into()))?;
+
+    // Validate scheme syntax: must start with ASCII letter, contain only
+    // ASCII letters, digits, '+', '-' or '.'.
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(AppError::Validation(format!(
+            "Схема «{scheme}» имеет недопустимый синтаксис"
+        )));
+    }
+    if !scheme
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return Err(AppError::Validation(format!(
+            "Схема «{scheme}» имеет недопустимый синтаксис"
+        )));
+    }
 
     if !ALLOWED_SCHEMES.contains(&scheme.as_str()) {
         return Err(AppError::Validation(format!(
@@ -114,6 +139,8 @@ pub fn open_devtools(window: tauri::WebviewWindow) {
 /// has no console (`windows_subsystem = "windows"`) and writes nowhere.
 #[tauri::command]
 pub fn dev_log(scope: String, message: String) {
+    let scope: String = scope.chars().take(64).collect();
+    let message: String = message.chars().take(4096).collect();
     info!(target: "frontend", "[phonebook:{scope}] {message}");
 }
 
@@ -165,6 +192,41 @@ mod tests {
             assert!(
                 validate_external_url(url).is_err(),
                 "{url} должен быть отклонён"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_error_does_not_leak_details() {
+        let url = "https://example.com/page?token=super-secret";
+        let err = spawn_external("phonebook-no-such-handler-xyz", None, url)
+            .expect_err("запуск несуществующей программы должен завершаться ошибкой");
+
+        match err {
+            AppError::Internal(message) => {
+                assert_eq!(message, "не удалось открыть ссылку");
+                assert!(!message.contains("super-secret"));
+                assert!(!message.contains(url));
+                assert!(!message.contains("phonebook-no-such-handler-xyz"));
+            }
+            other => panic!("ожидался AppError::Internal, получен: {other}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_scheme() {
+        for url in [
+            "1http://example.com",
+            "-scheme://host",
+            ".bad://host",
+            "+plus://host",
+            "héllo://host",
+            "ht tp://host",
+            "sc!eme://host",
+        ] {
+            assert!(
+                validate_external_url(url).is_err(),
+                "{url} должен быть отклонён (недопустимая схема)"
             );
         }
     }

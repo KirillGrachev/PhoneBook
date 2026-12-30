@@ -13,6 +13,7 @@ import { useSyncStatus } from '@/hooks/useSyncStatus';
 import { translateBackendError } from '@/lib/errors';
 import { personNameForLanguage } from '@/lib/transliteration';
 import { useAppStore } from '@/store/useAppStore';
+import { flushConfigSave } from '@/store/configStorage';
 
 import { toInput } from './settingsAdUtils';
 import { SettingsAdDuplicates } from './SettingsAdDuplicates';
@@ -77,20 +78,13 @@ export function SettingsAdView() {
   };
 
   const removeOrg = async (index: number) => {
-    const removed = configs[index];
     const next = configs.filter((_, i) => i !== index);
     setLdapConfigs(next);
     setRemovingOrg(null);
     // The open card may belong to the removed organization; clear it so the
     // detail pane does not flash a load error before the next sync refreshes.
     useAppStore.setState({ selectedId: null });
-    if (desktop && removed.organization && removed.hasPassword) {
-      try {
-        await configApi.setPassword(removed.organization, null);
-      } catch (error) {
-        console.warn('[ad-settings] не удалось удалить секрет', error);
-      }
-    }
+    // Rust removes the credential only after the configuration is saved.
   };
 
   const testOrg = async (index: number) => {
@@ -156,15 +150,18 @@ export function SettingsAdView() {
     }
   };
 
-  const savePassword = async (index: number) => {
+  const savePassword = async (index: number, clear = false) => {
     const config = configs[index];
-    const password = passwordDrafts[config.organization] ?? '';
+    const password = clear ? '' : (passwordDrafts[config.organization] ?? '');
     if (!config.organization.trim()) {
       toast.error(t('settings.ad.orgRequired'), { id: 'ad-password-error' });
       return;
     }
     try {
-      await configApi.setPassword(config.organization, password || null);
+      if (password) {
+        await flushConfigSave();
+      }
+      await configApi.setPassword(config.organization, password || null, toInput(config));
       setPasswordDrafts((drafts) => ({ ...drafts, [config.organization]: '' }));
       const saved = await configApi.load();
       setLdapConfigs(saved.ldapConfigs);
@@ -199,7 +196,7 @@ export function SettingsAdView() {
     setDupBusy('preview');
     try {
       const preview = await contactsApi.previewDuplicates();
-      devLog('dedup', { preview });
+      devLog('dedup', { groups: preview.groups, removable: preview.removable });
       if (preview.groups === 0) {
         toast.success(t('settings.ad.duplicatesNone'), { id: 'dedup-result' });
       } else {
@@ -282,6 +279,7 @@ export function SettingsAdView() {
                     setPasswordDrafts((drafts) => ({ ...drafts, [config.organization]: value }))
                   }
                   onSavePassword={() => void savePassword(index)}
+                  onClearPassword={() => void savePassword(index, true)}
                   onRemove={() => setRemovingOrg(index)}
                   onTest={() => void testOrg(index)}
                 />

@@ -63,10 +63,9 @@ export function useVcard(contact: Contact | null | undefined): string {
     const vcardContact = { ...contact, fullName: displayName };
     const fallback = generateVcard(vcardContact, { preferExternalPhone });
     devLog('vcard', {
-      mode: activeTab,
       preferExternalPhone,
-      ipPhone: contact.ipPhone ?? null,
-      phoneExternal: contact.fullIpPhone ?? null,
+      hasIpPhone: Boolean(contact.ipPhone),
+      hasExternalPhone: Boolean(contact.fullIpPhone),
       mock: isMockMode(),
     });
     if (isMockMode()) {
@@ -93,8 +92,8 @@ export function useVcard(contact: Contact | null | undefined): string {
           setVcard(value);
         }
       })
-      .catch((error) => {
-        console.warn('[vcard] backend unavailable, using local generator', error);
+      .catch(() => {
+        console.warn('[vcard] backend unavailable, using local generator');
         if (!cancelled) {
           setVcard(fallback);
         }

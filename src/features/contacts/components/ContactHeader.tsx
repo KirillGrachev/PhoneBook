@@ -30,7 +30,7 @@ export function ContactHeader({ contact, onWrite, onActionClick }: ContactHeader
   );
 
   const handleToggleSave = () => {
-    devLog('favorite', { id: contact.id, name: displayName, saved: !isSaved });
+    devLog('favorite', { saved: !isSaved });
     toggleSavedContact(contact.id);
     if (isSaved) {
       toast.success(t('removedFromContacts', { name: displayName }), {
@@ -85,7 +85,7 @@ export function ContactHeader({ contact, onWrite, onActionClick }: ContactHeader
                 // tail the server will not understand which chat to open. An empty pager -
                 // there is no button at all.
                 const url = `trueconf:${contact.trueconfId}&do=chat`;
-                devLog('trueconf', { trueconfId: contact.trueconfId, url });
+                devLog('trueconf', { requested: true });
                 onActionClick('trueconf', url);
               }}
               className="flex flex-1 items-center justify-center gap-2 h-[40px] rounded-[10px] bg-[#1a78c2] hover:bg-[#135d96] text-white transition-all duration-300 cursor-pointer shadow-sm min-w-0 px-2 no-ring"

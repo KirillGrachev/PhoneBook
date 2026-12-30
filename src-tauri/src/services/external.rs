@@ -17,8 +17,9 @@
 //! doctrine as AD sync): file edits are picked up without
 //! manual cleanup; disabling the option removes the records from results entirely.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::Serialize;
@@ -160,6 +161,68 @@ fn cached_fallback(db: &Db, path: &str, reason: String) -> Result<ExternalRefres
     Ok(ExternalRefresh::Cached { count })
 }
 
+/// Read at most `MAX_FILE_BYTES + 1` bytes from the file.
+/// Returns an error if the file exceeds the limit without loading it all.
+fn read_file_bounded(path: &str) -> Result<String, AppError> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| AppError::ExternalFile(format!("не удалось открыть файл: {error}")))?;
+    let mut buffer = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|error| AppError::ExternalFile(format!("не удалось прочитать файл: {error}")))?;
+    if buffer.len() as u64 > MAX_FILE_BYTES {
+        return Err(AppError::ExternalFile(format!(
+            "файл {} слишком большой для телефонной книги",
+            path
+        )));
+    }
+    String::from_utf8(buffer).map_err(|error| {
+        AppError::ExternalFile(format!("не удалось прочитать файл как UTF-8: {error}"))
+    })
+}
+
+/// Build a HashMap of normalized AD display names for O(1) duplicate lookup.
+fn build_ad_duplicate_map(
+    ad_contacts: &[AdDuplicateRecord],
+) -> HashMap<String, Vec<&AdDuplicateRecord>> {
+    let mut map: HashMap<String, Vec<&AdDuplicateRecord>> = HashMap::new();
+    for ad in ad_contacts {
+        let name = normalized_text(&ad.display_name);
+        if !name.is_empty() {
+            map.entry(name).or_default().push(ad);
+        }
+    }
+    map
+}
+
+/// Check if a record is a duplicate of any AD contact using the pre-built map.
+fn is_ad_duplicate_with_map(
+    record: &UserRecord,
+    ad_map: &HashMap<String, Vec<&AdDuplicateRecord>>,
+) -> bool {
+    let name = normalized_text(&record.display_name);
+    if name.is_empty() {
+        return false;
+    }
+    let candidates = match ad_map.get(&name) {
+        Some(candidates) => candidates,
+        None => return false,
+    };
+    candidates.iter().any(|ad| {
+        same_text(record.email.as_deref(), ad.email.as_deref())
+            || same_phone(record.ip_phone.as_deref(), ad.ip_phone.as_deref())
+            || same_phone(
+                record.phone_external.as_deref(),
+                ad.phone_external.as_deref(),
+            )
+            || same_phone(record.phone_mobile.as_deref(), ad.phone_mobile.as_deref())
+            || same_text(record.title.as_deref(), ad.title.as_deref())
+            || same_text(record.department.as_deref(), ad.department.as_deref())
+            || same_text(record.company.as_deref(), ad.company.as_deref())
+            || same_text(record.office.as_deref(), ad.office.as_deref())
+    })
+}
+
 /// Load external phone files into the cache according to settings.
 ///
 /// Each file becomes a separate lookup source. All files
@@ -171,10 +234,13 @@ pub fn refresh(
     paths: &[String],
     hide_ad_duplicates: bool,
 ) -> Result<ExternalRefresh, AppError> {
+    // Deduplicate configured paths after trimming, preserving original order and source labels.
+    let mut seen_paths = HashSet::new();
     let paths: Vec<&str> = paths
         .iter()
         .map(|path| path.trim())
         .filter(|path| !path.is_empty())
+        .filter(|path| seen_paths.insert(path.to_string()))
         .collect();
     if !enabled || paths.is_empty() {
         let cleared = db.clear_external_users()?;
@@ -192,6 +258,7 @@ pub fn refresh(
     } else {
         Vec::new()
     };
+    let ad_map = build_ad_duplicate_map(&ad_contacts);
 
     for path in paths {
         let metadata = match fs::metadata(path) {
@@ -206,14 +273,10 @@ pub fn refresh(
                 metadata.len()
             )));
         }
-        let content = match fs::read_to_string(path) {
+        let content = match read_file_bounded(path) {
             Ok(content) => content,
             Err(error) => {
-                return cached_fallback(
-                    db,
-                    path,
-                    format!("не удалось прочитать файл как UTF-8: {error}"),
-                );
+                return cached_fallback(db, path, format!("{error}"));
             }
         };
         let parsed = parse_phonebook_xml(&content)?;
@@ -243,7 +306,7 @@ pub fn refresh(
         let records = if hide_ad_duplicates {
             records
                 .into_iter()
-                .filter(|record| !is_ad_duplicate(record, &ad_contacts))
+                .filter(|record| !is_ad_duplicate_with_map(record, &ad_map))
                 .collect::<Vec<_>>()
         } else {
             records
@@ -270,6 +333,7 @@ pub fn refresh(
 ///
 /// An external record is considered a duplicate only on a name match; a single
 /// phone/email without a name match is not enough.
+#[cfg(test)]
 fn is_ad_duplicate(record: &UserRecord, ad_contacts: &[AdDuplicateRecord]) -> bool {
     let name = normalized_text(&record.display_name);
     if name.is_empty() {
@@ -535,5 +599,144 @@ mod tests {
             phone_mobile: None,
         };
         assert!(!is_ad_duplicate(external, &[unrelated]));
+    }
+
+    #[test]
+    fn duplicate_detection_with_map_matches_original() {
+        let parsed = parse_phonebook_xml(SAMPLE).expect("parse");
+        let records = build_records(&parsed, "Yealink");
+        let external = &records[0];
+
+        let ad = AdDuplicateRecord {
+            display_name: external.display_name.clone(),
+            title: None,
+            department: external.department.clone(),
+            company: None,
+            office: None,
+            email: None,
+            ip_phone: external.ip_phone.clone(),
+            phone_external: None,
+            phone_mobile: None,
+        };
+
+        let ad_contacts = vec![ad];
+        let ad_map = build_ad_duplicate_map(&ad_contacts);
+
+        // Map-based result must match original slice-based result.
+        assert_eq!(
+            is_ad_duplicate_with_map(external, &ad_map),
+            is_ad_duplicate(external, &ad_contacts)
+        );
+
+        // Wrong name: no match in either.
+        let mut wrong_name_record = ad_contacts[0].clone();
+        wrong_name_record.display_name = format!("{} 2", external.display_name);
+        let wrong_contacts = vec![wrong_name_record];
+        let wrong_map = build_ad_duplicate_map(&wrong_contacts);
+        assert_eq!(
+            is_ad_duplicate_with_map(external, &wrong_map),
+            is_ad_duplicate(external, &wrong_contacts)
+        );
+        assert!(!is_ad_duplicate_with_map(external, &wrong_map));
+
+        // Unrelated contact: same name but no matching attributes.
+        let unrelated = AdDuplicateRecord {
+            display_name: external.display_name.clone(),
+            title: None,
+            department: None,
+            company: None,
+            office: None,
+            email: Some("other@example.invalid".into()),
+            ip_phone: Some("999999".into()),
+            phone_external: None,
+            phone_mobile: None,
+        };
+        let unrelated_contacts = vec![unrelated];
+        let unrelated_map = build_ad_duplicate_map(&unrelated_contacts);
+        assert_eq!(
+            is_ad_duplicate_with_map(external, &unrelated_map),
+            is_ad_duplicate(external, &unrelated_contacts)
+        );
+        assert!(!is_ad_duplicate_with_map(external, &unrelated_map));
+
+        // Empty AD contacts: no duplicates.
+        let empty_map = build_ad_duplicate_map(&[]);
+        assert!(!is_ad_duplicate_with_map(external, &empty_map));
+    }
+
+    #[test]
+    fn oversized_file_is_rejected_without_full_read() {
+        use crate::services::db::Db;
+
+        let db = Db::open_in_memory().expect("db");
+        let dir = std::env::temp_dir().join(format!(
+            "kmpb-external-oversize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // Create a file larger than MAX_FILE_BYTES.
+        let big_file = dir.join("big.xml");
+        let mut content = String::from(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<IPPhoneBook>\n<Title>Big</Title>\n",
+        );
+        // Pad with enough data to exceed MAX_FILE_BYTES (8 MB).
+        let padding_line = "A".repeat(1024);
+        while content.len() as u64 <= MAX_FILE_BYTES {
+            content.push_str(&padding_line);
+            content.push('\n');
+        }
+        std::fs::write(&big_file, &content).expect("write big file");
+
+        let path = big_file.to_string_lossy().into_owned();
+        let result = refresh(&db, true, &[path], false);
+        // Should fail with ExternalFile error about oversized file.
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "EXTERNAL_FILE");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn configured_path_dedupe_preserves_order() {
+        use crate::services::db::Db;
+
+        let db = Db::open_in_memory().expect("db");
+        let dir = std::env::temp_dir().join(format!(
+            "kmpb-external-dedupe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let first = dir.join("first.xml");
+        std::fs::write(&first, SAMPLE.replace("Yealink", "Source A")).expect("first");
+
+        let first_path = first.to_string_lossy().into_owned();
+
+        // Pass the same path multiple times (with whitespace variations).
+        let paths = vec![
+            format!("  {}  ", first_path),
+            first_path.clone(),
+            format!(" {}", first_path),
+        ];
+
+        let result = refresh(&db, true, &paths, false).expect("refresh");
+        let ExternalRefresh::Loaded { sources, count } = result else {
+            panic!("expected loaded result");
+        };
+        // Should only load once despite duplicate paths.
+        assert_eq!(sources.len(), 1);
+        assert_eq!(count, 4);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

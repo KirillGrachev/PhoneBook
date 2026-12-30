@@ -3,6 +3,96 @@
 All notable changes to KMAruda PhoneBook are documented here. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- LDAP passwords are bound to the exact connection identity. After updating, enter saved service-account passwords again; legacy name-only credentials are never reused automatically. Windows-session authentication is unaffected. Managed service-account profiles offer password-only re-entry without unlocking connection settings.
+- Windows uninstall removes only owned generic PhoneBook credentials, using the native credential API instead of command output.
+- Oversized encrypted configurations are rejected before replacing the current file.
+- Updated vulnerable npm and Rust dependencies; PRs now run OSV checks before release.
+- Release publishing requires a matching version tag on main, successful CI and OSV checks for that commit, and a new release version. Existing releases are never overwritten.
+- Serialized encrypted cache writes preserve the newest committed data; deduplication invalidates stale search results.
+
+- vCard exports now escape all CR/LF variants, discard malformed UID values and omit directory-based fallback ids in desktop and demo modes.
+- Contact diagnostic events retain only action flags/counts; employee identifiers, names, email addresses, phone numbers, target URLs, duplicate names and raw error text are no longer recorded.
+
+- The encrypted cache write is now an atomic rename with a single retry; if the
+  replacement still fails, the temporary container is removed, so a stale
+  `.enctmp` file never survives a failed save.
+- Unreadable cache containers (`phonebook.db.unreadable-<timestamp>`) are now
+  capped at the five newest files; older quarantined containers are
+  zero-overwritten.
+- Intermediate copies of the cache key (the hex strings read from the secret
+  store and produced by key generation) are wrapped in `Zeroizing` and wiped
+  when they leave scope. The key itself stays in memory for the app's lifetime
+  because the SQLite connection needs it; this is a known limitation.
+- LDAP URLs are now validated strictly: embedded credentials, query and fragment
+  are rejected, the host is parsed safely for IPv6, and validation errors never
+  echo the raw URL where a password could appear.
+- Raw LDAP server and OS error text is kept out of user-facing messages and
+  logs; diagnostics record only result codes, I/O kinds and text lengths.
+- LDAP user filters are now an opaque type constructed only from a numeric uSN,
+  and both `fetch_users` and `test_connection` always unbind the session,
+  including on failure paths.
+- Imported configuration cannot silently enable disabled TLS validation or
+  automatic external phonebook reading; external paths are imported disabled
+  and the user must enable them after review. Exchange files are also capped at
+  10 MiB and group ids/names reject control characters.
+- LDAP diagnostics sample search is now bounded to prevent unbounded queries.
+- The zbus 5.19 advisory exception is documented through cargo-audit,
+  cargo-deny and OSV.
+- The configuration encryption key is now derived from the cache key with a
+  domain-separated SHA-256 context; legacy configs are migrated on load.
+- The MSI uninstaller validates product codes, no longer recursively removes
+  the shared ProgramData directory, and parses credential targets safely.
+- Configuration exchange exports write to a same-directory temporary file,
+  set owner-only permissions on Unix, sync and atomically rename; content above
+  10 MiB is rejected and disabled certificate validation is logged.
+- Database key material is shared through `Arc<Zeroizing<...>>`; clones no longer
+  copy the bytes and the key is wiped when the last handle is dropped.
+- Configuration load/save wraps decrypted plaintext, serialized JSON and the
+  derived config key in `Zeroizing`; external phonebook path lists are capped at
+  100 entries and 4096 characters per path.
+
+### Performance
+
+- External phonebook duplicate detection uses a normalized HashMap; file reads
+  are bounded and configured paths are deduplicated.
+- Search cache is invalidated after DB commits; `PRAGMA optimize` is moved
+  outside transactions.
+- LDAP full selections are capped at 200,000 users and 256 MiB of thumbnails
+  to prevent unbounded memory growth.
+- Blocking ConfigStore, SQLite and keyring work in the sync scheduler is moved
+  off the async runtime.
+- AD synchronization defers encrypted-container writes and flushes once after
+  all organizations; direct writes and external refresh still persist
+  immediately.
+- Contact photo IPC payloads are capped at 2 MiB before base64 encoding.
+
+### Fixed
+
+- LDAP bind failure now fails over to the next domain controller, retrying only
+  transient errors; auth, TLS, protocol and validation failures are never retried.
+- Sync single-flight claim is made atomic; completion is cleared and emitted via
+  an RAII guard even on panic.
+- Configuration hydration is protected: load failures are retried and reported,
+  saves are serialized, and import versions and numeric bounds are validated.
+- Config containers are capped at 1 MiB to prevent oversized files.
+- Legacy application-data migration now copies nested directories recursively,
+  uses unpredictable `create_new` temp files, fsync and permission preservation
+  before atomic rename, and keeps the old directory when an unsupported entry
+  prevents a complete transfer.
+
+### Internal
+
+- Added the `zeroize` dependency.
+- Added the `sha2` dependency for config-key domain separation.
+- Added unit tests for the atomic rename retry, the quarantine retention cap
+  and the guard that never removes the newest quarantined file.
+- Release workflow write permission is scoped to the publishing job; manual
+  release dispatch is restricted to main or tags.
+
 ## [0.2.38] - 2026-12-08
 
 ### Security

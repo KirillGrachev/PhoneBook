@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 use crate::error::AppError;
@@ -84,8 +83,6 @@ pub struct SyncStatus {
 #[derive(Default)]
 struct Inner {
     running: AtomicBool,
-    /// Single-flight "gate": held for the entire run.
-    gate: AsyncMutex<()>,
     running_orgs: Mutex<Vec<String>>,
     /// Last successful batch read of external XML files, keyed by path.
     external_last_refresh: Mutex<HashMap<String, Instant>>,
@@ -102,6 +99,31 @@ impl Default for SyncManager {
     }
 }
 
+/// Clears the `running` flag and emits `RunFinished` on drop, so cleanup
+/// happens even if the run panics. The flag is claimed via [`SyncManager::try_begin`].
+struct RunGuard {
+    inner: Arc<Inner>,
+    on_finish: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl RunGuard {
+    fn new(inner: Arc<Inner>, on_finish: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            inner,
+            on_finish: Some(Box::new(on_finish)),
+        }
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.inner.running.store(false, Ordering::SeqCst);
+        if let Some(on_finish) = self.on_finish.take() {
+            on_finish();
+        }
+    }
+}
+
 impl SyncManager {
     pub fn new() -> Self {
         Self {
@@ -111,6 +133,14 @@ impl SyncManager {
 
     pub fn is_running(&self) -> bool {
         self.inner.running.load(Ordering::SeqCst)
+    }
+
+    /// Atomically claims the single-flight slot. `false` when a run is active.
+    fn try_begin(&self) -> bool {
+        self.inner
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     fn mark_external_refreshed(&self, paths: &[String]) {
@@ -151,28 +181,35 @@ impl SyncManager {
     /// Starts sync in the background without blocking the caller.
     /// Returns `false` if a run is already in progress.
     pub fn spawn(&self, app: AppHandle, force: bool) -> bool {
-        if self.is_running() {
+        if !self.try_begin() {
             return false;
         }
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            manager.run(&app, force).await;
+            manager.run_claimed(app, force).await;
         });
         true
     }
 
     /// Full sync run (single-flight).
     pub async fn run(&self, app: &AppHandle, force: bool) {
-        let Ok(_guard) = self.inner.gate.try_lock() else {
+        if !self.try_begin() {
             info!("синхронизация уже выполняется — новый запуск пропущен");
             return;
-        };
-        self.inner.running.store(true, Ordering::SeqCst);
-        if let Err(e) = self.run_inner(app, force).await {
+        }
+        self.run_claimed(app.clone(), force).await;
+    }
+
+    /// Runs a claimed sync and guarantees cleanup: the `running` flag is
+    /// cleared and `RunFinished` is emitted even if the run panics.
+    async fn run_claimed(&self, app: AppHandle, force: bool) {
+        let finish_app = app.clone();
+        let _guard = RunGuard::new(self.inner.clone(), move || {
+            emit(&finish_app, SyncEvent::RunFinished)
+        });
+        if let Err(e) = self.run_inner(&app, force).await {
             warn!(error = %e, "сбой прогона синхронизации");
         }
-        self.inner.running.store(false, Ordering::SeqCst);
-        emit(app, SyncEvent::RunFinished);
     }
 
     async fn run_inner(&self, app: &AppHandle, force: bool) -> Result<(), AppError> {
@@ -189,7 +226,7 @@ impl SyncManager {
 
         // The external phone file does not depend on AD connections: we load before
         // organization checks, so the lookup works even without the catalog.
-        refresh_external(&state.db, &config);
+        spawn_refresh_external(state.db.clone(), config.clone()).await;
         self.mark_external_refreshed(&config.external_phonebook_paths);
 
         let orgs: Vec<&LdapOrgConfig> = config
@@ -219,7 +256,7 @@ impl SyncManager {
         for org in orgs {
             self.sync_org(
                 app,
-                &state.db,
+                &state,
                 org,
                 force,
                 config.ldap_connect_timeout_secs,
@@ -232,21 +269,32 @@ impl SyncManager {
         // the first load of the external file. Reapply the files,
         // to cut off newly appeared Yealink + AD duplicates by full name and contacts.
         if config.external_phonebook_enabled && !config.external_phonebook_paths.is_empty() {
-            refresh_external(&state.db, &config);
+            spawn_refresh_external(state.db.clone(), config.clone()).await;
             self.mark_external_refreshed(&config.external_phonebook_paths);
         }
+
+        // Recoverable from AD; a single container flush after all organizations
+        // replaces per-org rewrites, eliminating redundant I/O.
+        let flush_db = state.db.clone();
+        match tokio::task::spawn_blocking(move || flush_db.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "flush кэша после синхронизации завершился ошибкой"),
+            Err(e) => warn!(error = %e, "flush кэша: ошибка spawn_blocking"),
+        }
+
         Ok(())
     }
 
     async fn sync_org(
         &self,
         app: &AppHandle,
-        db: &Db,
+        state: &AppState,
         org: &LdapOrgConfig,
         force: bool,
         connect_timeout_secs: u32,
         operation_timeout_secs: u32,
     ) {
+        let db = &state.db;
         let name = org.organization.clone();
         emit(
             app,
@@ -260,11 +308,21 @@ impl SyncManager {
         // A delta instead of a full sample: uSNChanged is a monotonic AD marker.
         // The delta does not see tombstones, so once a day or on a manual
         // startup we perform a full selection and remove disappeared records.
-        let meta = db
-            .sync_meta()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|meta| meta.organization == name);
+        let db_meta = db.clone();
+        let meta_name = name.clone();
+        let meta_result = tokio::task::spawn_blocking(move || db_meta.sync_meta()).await;
+        let meta = match meta_result {
+            Ok(result) => result
+                .unwrap_or_default()
+                .into_iter()
+                .find(|meta| meta.organization == meta_name),
+            Err(e) => {
+                let error = AppError::Internal(format!("sync_meta: {e}"));
+                report_failure(app, db, &name, &error).await;
+                self.set_org_running(&name, false);
+                return;
+            }
+        };
         let needs_full = force
             || meta.as_ref().and_then(|meta| meta.last_usn).is_none()
             || meta
@@ -281,19 +339,26 @@ impl SyncManager {
         };
         let filter = ldap::user_filter_since(since);
 
-        let password_org = name.clone();
-        let password =
-            match tokio::task::spawn_blocking(move || ConfigStore::get_password(&password_org))
-                .await
-            {
-                Ok(password) => password,
-                Err(error) => {
-                    let error = AppError::Internal(format!("keyring: {error}"));
-                    report_failure(app, db, &name, &error);
-                    self.set_org_running(&name, false);
-                    return;
-                }
-            };
+        let saved_connection = org.clone();
+        let config_dir = state.config_dir.clone();
+        let password = match tokio::task::spawn_blocking(move || {
+            ConfigStore::password_for_saved_identity(&config_dir, &saved_connection)
+        })
+        .await
+        {
+            Ok(Ok(password)) => password,
+            Ok(Err(error)) => {
+                report_failure(app, db, &name, &error).await;
+                self.set_org_running(&name, false);
+                return;
+            }
+            Err(error) => {
+                let error = AppError::Internal(format!("keyring: {error}"));
+                report_failure(app, db, &name, &error).await;
+                self.set_org_running(&name, false);
+                return;
+            }
+        };
         let credentials = DirectoryCredentials {
             ldap_url: org.ldap_url.as_str(),
             base_dn: org.base_dn.as_str(),
@@ -345,13 +410,18 @@ impl SyncManager {
         match fetched {
             Ok(raw_users) => {
                 let user_records = records::build_records(raw_users);
-                let write = if needs_full {
-                    db.replace_org_users(&name, &user_records)
-                } else {
-                    db.merge_org_users(&name, &user_records)
-                };
-                match write {
-                    Ok(count) => {
+                let db_write = db.clone();
+                let write_name = name.clone();
+                let write_result = tokio::task::spawn_blocking(move || {
+                    if needs_full {
+                        db_write.replace_org_users_deferred(&write_name, &user_records)
+                    } else {
+                        db_write.merge_org_users_deferred(&write_name, &user_records)
+                    }
+                })
+                .await;
+                match write_result {
+                    Ok(Ok(count)) => {
                         info!(organization = %name, count, "синхронизация организации завершена");
                         emit(
                             app,
@@ -362,10 +432,14 @@ impl SyncManager {
                             },
                         );
                     }
-                    Err(e) => report_failure(app, db, &name, &e),
+                    Ok(Err(e)) => report_failure(app, db, &name, &e).await,
+                    Err(e) => {
+                        let error = AppError::Internal(format!("db write: {e}"));
+                        report_failure(app, db, &name, &error).await;
+                    }
                 }
             }
-            Err(e) => report_failure(app, db, &name, &e),
+            Err(e) => report_failure(app, db, &name, &e).await,
         }
 
         self.set_org_running(&name, false);
@@ -430,21 +504,34 @@ impl SyncManager {
             let mut external_initialized = false;
             loop {
                 let state = app.state::<AppState>().inner().clone();
-                match ConfigStore::load(&state.config_dir) {
-                    Ok(config) => {
-                        if policy::needs_sync(&state.db, &config) {
+                let config_dir = state.config_dir.clone();
+                let db_check = state.db.clone();
+                let scheduler_result = tokio::task::spawn_blocking(move || {
+                    ConfigStore::load(&config_dir).map(|config| {
+                        let needs = policy::needs_sync(&db_check, &config);
+                        (config, needs)
+                    })
+                })
+                .await;
+
+                match scheduler_result {
+                    Ok(Ok((config, needs))) => {
+                        if needs {
                             info!("кэш устарел или пуст — запускаю фоновую синхронизацию");
                             self.run(&app, false).await;
                         } else if !external_initialized || self.external_refresh_due(&config) {
                             // External files are still re-read as one atomic
                             // batch; the per-file interval decides when the
                             // batch is due.
-                            refresh_external(&state.db, &config);
+                            spawn_refresh_external(state.db.clone(), config.clone()).await;
                             self.mark_external_refreshed(&config.external_phonebook_paths);
                         }
                         external_initialized = true;
                     }
-                    Err(e) => warn!(error = %e, "планировщик: не удалось прочитать конфигурацию"),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "планировщик: не удалось прочитать конфигурацию")
+                    }
+                    Err(e) => warn!(error = %e, "планировщик: ошибка spawn_blocking"),
                 }
                 tokio::time::sleep(SCHEDULE_TICK).await;
             }
@@ -477,16 +564,33 @@ fn refresh_external(db: &Db, config: &AppConfig) {
     }
 }
 
+/// Spawns `refresh_external` on a blocking thread pool so the async runtime
+/// is not blocked by synchronous DB/file I/O. Logs JoinError if the task panics.
+async fn spawn_refresh_external(db: Db, config: AppConfig) {
+    if let Err(e) = tokio::task::spawn_blocking(move || refresh_external(&db, &config)).await {
+        warn!(error = %e, "внешний телефонный файл: ошибка spawn_blocking");
+    }
+}
+
 fn emit(app: &AppHandle, event: SyncEvent) {
     if let Err(e) = app.emit(SYNC_EVENT, event) {
         warn!(error = %e, "не удалось отправить событие синхронизации");
     }
 }
 
-fn report_failure(app: &AppHandle, db: &Db, organization: &str, error: &AppError) {
+async fn report_failure(app: &AppHandle, db: &Db, organization: &str, error: &AppError) {
     warn!(organization, error = %error, "синхронизация организации завершилась ошибкой");
-    if let Err(e) = db.set_sync_error(organization, &error.to_string()) {
-        warn!(error = %e, "не удалось записать ошибку синхронизации в sync_meta");
+    let db_err = db.clone();
+    let org_err = organization.to_string();
+    let msg_err = error.to_string();
+    match tokio::task::spawn_blocking(move || db_err.set_sync_error(&org_err, &msg_err)).await {
+        Err(join_err) => {
+            warn!(error = %join_err, "не удалось записать ошибку синхронизации в sync_meta");
+        }
+        Ok(Err(app_err)) => {
+            warn!(error = %app_err, "не удалось записать ошибку синхронизации в sync_meta");
+        }
+        Ok(Ok(())) => {}
     }
     emit(
         app,
@@ -547,6 +651,70 @@ mod tests {
         assert!(
             !manager.external_refresh_due(&config),
             "manual-only files never trigger the scheduler"
+        );
+    }
+
+    #[test]
+    fn try_begin_claims_single_flight_slot() {
+        let manager = SyncManager::new();
+        assert!(manager.try_begin(), "first claim succeeds");
+        assert!(
+            !manager.try_begin(),
+            "second claim is rejected while a run is active"
+        );
+        assert!(manager.is_running());
+        manager.inner.running.store(false, Ordering::SeqCst);
+        assert!(
+            manager.try_begin(),
+            "claim succeeds again once the run ended"
+        );
+    }
+
+    #[test]
+    fn run_guard_clears_flag_and_fires_on_finish_on_drop() {
+        let inner = Arc::new(Inner::default());
+        inner.running.store(true, Ordering::SeqCst);
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        {
+            let _guard = RunGuard::new(inner.clone(), move || {
+                counter_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(inner.running.load(Ordering::SeqCst));
+        }
+        assert!(
+            !inner.running.load(Ordering::SeqCst),
+            "flag cleared on drop"
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "on_finish fired exactly once"
+        );
+    }
+
+    #[test]
+    fn run_guard_cleans_up_even_when_the_run_panics() {
+        let inner = Arc::new(Inner::default());
+        inner.running.store(true, Ordering::SeqCst);
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        let inner_check = inner.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = RunGuard::new(inner, move || {
+                counter_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            panic!("simulated run failure");
+        }));
+        assert!(result.is_err());
+        assert!(
+            !inner_check.running.load(Ordering::SeqCst),
+            "flag cleared during unwind"
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "on_finish fired during unwind"
         );
     }
 }

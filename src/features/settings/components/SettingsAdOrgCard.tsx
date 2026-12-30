@@ -19,6 +19,7 @@ interface SettingsAdOrgCardProps {
   onChange: (patch: Partial<LdapOrgConfigDto>) => void;
   onPasswordChange: (value: string) => void;
   onSavePassword: () => void;
+  onClearPassword: () => void;
   onRemove: () => void;
   onTest: () => void;
 }
@@ -35,6 +36,7 @@ export function SettingsAdOrgCard({
   onChange,
   onPasswordChange,
   onSavePassword,
+  onClearPassword,
   onRemove,
   onTest,
 }: SettingsAdOrgCardProps) {
@@ -53,6 +55,7 @@ export function SettingsAdOrgCard({
           onChange={onChange}
           onPasswordChange={onPasswordChange}
           onSave={onSavePassword}
+          onClear={onClearPassword}
         />
       )}
       <SettingsAdTlsFields config={config} onChange={onChange} />

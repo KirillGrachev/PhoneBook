@@ -394,6 +394,92 @@ fn sync_meta_tracks_success_and_errors() {
 }
 
 #[test]
+fn concurrent_flushes_keep_newest_snapshot() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::thread;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let mut db = Db::open_in_memory().expect("test db");
+    // All saves below use the injected in-memory sink; this path is never opened.
+    db.path = Some(PathBuf::from("synthetic-flush-test.db"));
+    db.lock()
+        .execute_batch(
+            "CREATE TABLE flush_probe(value INTEGER); INSERT INTO flush_probe VALUES (1);",
+        )
+        .expect("seed");
+
+    let (old_ready_tx, old_ready_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let (saved_tx, saved_rx) = channel::<Vec<u8>>();
+
+    let first_db = db.clone();
+    let first_saved = saved_tx.clone();
+    let first = thread::spawn(move || {
+        first_db.flush_with(|_, _, bytes| {
+            old_ready_tx.send(()).expect("old snapshot");
+            release_rx.recv_timeout(DEADLINE).expect("release old save");
+            first_saved.send(bytes.to_vec()).expect("save old");
+            Ok(())
+        })
+    });
+    old_ready_rx.recv_timeout(DEADLINE).expect("first captured");
+
+    // The writer's connection is available even while the first save is paused.
+    {
+        let conn = db.conn.try_lock().expect("save must not hold SQLite lock");
+        conn.execute("UPDATE flush_probe SET value = 2", [])
+            .expect("new committed data");
+    }
+    let guard_is_held = db.flush_lock.try_lock().is_err();
+
+    let second_db = db.clone();
+    let (second_ready_tx, second_ready_rx) = channel();
+    let second = thread::spawn(move || {
+        second_ready_tx.send(()).expect("second started");
+        second_db.flush_with(|_, _, bytes| {
+            saved_tx.send(bytes.to_vec()).expect("save new");
+            Ok(())
+        })
+    });
+    second_ready_rx
+        .recv_timeout(DEADLINE)
+        .expect("second started");
+
+    // Capture a possible early write before releasing the first one; always
+    // release and join both threads before asserting to avoid stranded tests.
+    let early = saved_rx.recv_timeout(Duration::from_millis(150));
+    release_tx.send(()).expect("release");
+    first.join().expect("first thread").expect("first flush");
+    second.join().expect("second thread").expect("second flush");
+    assert!(guard_is_held, "the guard must be shared between clones");
+    assert!(matches!(early, Err(RecvTimeoutError::Timeout)));
+    let snapshots: Vec<_> = saved_rx.try_iter().collect();
+    assert_eq!(snapshots.len(), 2);
+
+    let read_value = |bytes: &[u8]| {
+        let mut restored = Connection::open_in_memory().expect("restore db");
+        encryption::restore(&mut restored, bytes).expect("restore synthetic snapshot");
+        restored
+            .query_row("SELECT value FROM flush_probe", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("restored value")
+    };
+    assert_eq!(read_value(&snapshots[0]), 1);
+    assert_eq!(read_value(&snapshots[1]), 2);
+}
+
+#[test]
+fn failed_flush_does_not_block_the_next_save() {
+    let mut db = Db::open_in_memory().expect("test db");
+    db.path = Some(PathBuf::from("synthetic-flush-test.db"));
+    assert!(db
+        .flush_with(|_, _, _| Err(AppError::Internal("synthetic save failure".into())))
+        .is_err());
+    db.flush_with(|_, _, _| Ok(())).expect("retry can save");
+}
+
+#[test]
 fn shared_cache_serialize_restore_roundtrip() {
     let flags = OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -513,8 +599,9 @@ fn reader_without_schema_falls_back_to_main_connection() {
     let base = sample_db();
     let db = Db {
         conn: Arc::clone(&base.conn),
+        flush_lock: Arc::clone(&base.flush_lock),
         path: None,
-        key: [0u8; 32],
+        key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_cache: Arc::new(Mutex::new(SearchCache::default())),
         // An empty DB without a schema behaves like a broken shared-cache reader.
@@ -864,8 +951,9 @@ fn encrypted_container_full_lifecycle() {
     encryption::restore(&mut conn, &restored).expect("restore");
     let db2 = Db {
         conn: Arc::new(Mutex::new(conn)),
+        flush_lock: Arc::new(Mutex::new(())),
         path: Some(path.clone()),
-        key,
+        key: Arc::new(zeroize::Zeroizing::new(key)),
         search_generation: Arc::new(AtomicU64::new(0)),
         search_cache: Arc::new(Mutex::new(SearchCache::default())),
         readers: Arc::new(Mutex::new(Vec::new())),
@@ -897,8 +985,9 @@ fn encrypted_container_full_lifecycle() {
             encryption::restore(&mut conn, &bytes).expect("restore");
             let db3 = Db {
                 conn: Arc::new(Mutex::new(conn)),
+                flush_lock: Arc::new(Mutex::new(())),
                 path: None,
-                key: [0u8; 32],
+                key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
                 search_generation: Arc::new(AtomicU64::new(0)),
                 search_cache: Arc::new(Mutex::new(SearchCache::default())),
                 readers: Arc::new(Mutex::new(Vec::new())),
@@ -1864,4 +1953,113 @@ fn repeated_external_refresh_does_not_accumulate_rows() {
         3,
         "two AD sources + external"
     );
+}
+
+#[test]
+fn deferred_org_write_does_not_persist_until_flush() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "phonebook-deferred-{}-{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("phonebook.db");
+    encryption::wipe_database_files(&path).expect("clean");
+    let key = encryption::generate_key().expect("key");
+    let org = "test-org";
+    let db = Db::open_in_memory().unwrap();
+    db.replace_org_users(org, &[record("g1", org, "Alice", "Eng", "1234")])
+        .unwrap();
+    let image = {
+        let mut conn = db.lock();
+        encryption::serialize(&mut conn).expect("serialize")
+    };
+    encryption::save(&path, &key, &image).unwrap();
+    let pre_bytes = std::fs::read(&path).unwrap();
+    let outcome = encryption::load(&path, &key).unwrap();
+    let mut conn2 = rusqlite::Connection::open_in_memory().unwrap();
+    match outcome {
+        encryption::LoadOutcome::Bytes(bytes) => {
+            encryption::restore(&mut conn2, &bytes).unwrap();
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let db2 = Db {
+        conn: std::sync::Arc::new(std::sync::Mutex::new(conn2)),
+        flush_lock: Arc::new(Mutex::new(())),
+        path: Some(path.clone()),
+        key: std::sync::Arc::new(zeroize::Zeroizing::new(key)),
+        search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        search_cache: std::sync::Arc::new(std::sync::Mutex::new(SearchCache::default())),
+        readers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let g1 = record("g1", org, "Alice", "Eng", "1234");
+    let g2 = record("g2", org, "Bob", "Sales", "5678");
+    db2.replace_org_users_deferred(org, &[g1, g2]).unwrap();
+    let after_deferred = std::fs::read(&path).unwrap();
+    assert_eq!(
+        pre_bytes, after_deferred,
+        "deferred write must not persist until flush"
+    );
+    db2.flush().unwrap();
+    let after_flush = std::fs::read(&path).unwrap();
+    assert_ne!(
+        pre_bytes, after_flush,
+        "flush must persist deferred changes"
+    );
+    let outcome2 = encryption::load(&path, &key).unwrap();
+    let mut verify_conn = rusqlite::Connection::open_in_memory().unwrap();
+    match outcome2 {
+        encryption::LoadOutcome::Bytes(bytes) => {
+            encryption::restore(&mut verify_conn, &bytes).unwrap();
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let verify_db = Db {
+        conn: std::sync::Arc::new(std::sync::Mutex::new(verify_conn)),
+        flush_lock: Arc::new(Mutex::new(())),
+        path: None,
+        key: std::sync::Arc::new(zeroize::Zeroizing::new(key)),
+        search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        search_cache: std::sync::Arc::new(std::sync::Mutex::new(SearchCache::default())),
+        readers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let count = verify_db.count().expect("count");
+    assert_eq!(count, 2);
+    drop(db2);
+    encryption::wipe_database_files(&path).expect("clean");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_photo_oversized_blob_is_rejected() {
+    let db = Db::open_in_memory().expect("in-memory db");
+    let mut user = record("g1", "КМАруда", "Иванов Иван", "IT", "11");
+    user.photo = Some(vec![0xAB; PHOTO_MAX_BYTES + 1]);
+    db.replace_org_users("КМАруда", &[user]).expect("sync");
+    assert!(
+        db.get_photo("g1").expect("photo").is_none(),
+        "blob over the cap is not returned"
+    );
+}
+
+#[test]
+fn get_photo_blob_at_cap_is_returned() {
+    let db = Db::open_in_memory().expect("in-memory db");
+    let mut user = record("g1", "КМАруда", "Иванов Иван", "IT", "11");
+    user.photo = Some(vec![0xCD; PHOTO_MAX_BYTES]);
+    db.replace_org_users("КМАруда", &[user]).expect("sync");
+    let photo = db.get_photo("g1").expect("photo");
+    assert_eq!(photo.map(|bytes| bytes.len()), Some(PHOTO_MAX_BYTES));
+}
+
+#[test]
+fn get_photo_missing_or_null_returns_none() {
+    let db = sample_db();
+    assert!(db.get_photo("g1").expect("photo").is_none());
+    assert!(db.get_photo("no-such-guid").expect("photo").is_none());
 }

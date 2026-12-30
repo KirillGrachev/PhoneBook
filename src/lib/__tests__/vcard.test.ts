@@ -15,6 +15,28 @@ const contact: Contact = {
   email: 'ivanov@kmaruda.ru',
 };
 
+describe('vCard export safety', () => {
+  it('escapes all line endings and removes non-text control characters', () => {
+    expect(escapeVcard('first\r\nsecond\rthird\nfourth\tfifth\u0000\u0085')).toBe(
+      'first\\nsecond\\nthird\\nfourth fifth',
+    );
+  });
+
+  it('never emits directory fallback ids or malformed ids as content lines', () => {
+    const sample: Contact = { id: 'sample-1', fullName: 'Example Person', email: 'person@example.test' };
+    for (const id of ['dn:OU=Example', 'sample\r\nX-UNEXPECTED:value', 'sample\rX-UNEXPECTED:value']) {
+      const result = generateVcard({ ...sample, id });
+      expect(result).not.toContain('UID:');
+      expect(result).not.toContain('X-UNEXPECTED:');
+      expect(result).toContain('EMAIL;TYPE=INTERNET:person@example.test');
+    }
+    expect(generateVcard({ ...sample, id: 'sample;1,2' })).toContain('UID:sample\\;1\\,2');
+    const result = generateVcard({ ...sample, department: 'one\rtwo\r\nthree\nfour\u0000' });
+    expect(result).toContain('ORG:;one\\ntwo\\nthree\\nfour');
+    expect(result.replace(/\r\n/g, '')).not.toMatch(/[\r\n\u0000]/);
+  });
+});
+
 describe('vcard (клиентский генератор)', () => {
   it('формирует валидную структуру vCard 3.0', () => {
     const vcard = generateVcard(contact);

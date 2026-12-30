@@ -79,10 +79,17 @@ General bugs without a security impact belong in the normal issue tracker.
   the `KMPBENC1` container (magic + 12-byte nonce + AES-256-GCM ciphertext of
   the serialized SQLite image). `config.json` uses `KMPBCFG1`, and the log uses
   `KMPBLOG1`; legacy readable files are migrated or removed on startup. The
+  config encryption key is derived from the cache key with a SHA-256 context
+  (`kmaruda-phonebook/config-key/v1`), so both purposes use distinct keys;
+  legacy configs encrypted with the raw cache key are re-encrypted on load. The
   32-byte key comes from the CSPRNG and is
   stored in the OS secret store (Windows Credential Manager, macOS Keychain,
-  Linux keyutils). Writes go through a temp file plus rename, and a file that is
-  foreign, truncated or undecryptable is zero-overwritten and recreated.
+  Linux keyutils). Writes go through a temp file and an atomic rename with one
+  retry; if the replacement fails, the temp container is removed. A foreign or
+  truncated container is zero-overwritten and recreated, while a valid container
+  whose key does not match is quarantined as
+  `phonebook.db.unreadable-<timestamp>` for later key recovery; only the five
+  newest quarantined files are kept.
   The WebView2 browser profile (cache/history/local storage) is not used for
   directory data and is removed at startup and on a normal exit; the legacy
   `.window-state.json` and daily plaintext logs are deleted.
@@ -91,7 +98,9 @@ General bugs without a security impact belong in the normal issue tracker.
   configuration resets `hasPassword`.
 - **Imported files.** Configuration and organization-group exchange files are
   parsed and validated in Rust (format marker, version, allowed values) before
-  the frontend applies them.
+  the frontend applies them. Imports cannot enable disabled TLS validation or
+  automatic external phonebook reading: imported external paths are disabled
+  until the user reviews and enables them. Content is capped at 10 MiB.
 - **External phonebook XML.** Parsed in a single streaming pass with
   `quick-xml`: no DOM, no external entity resolution, an 8 MiB size cap and a
   hard failure on malformed input.

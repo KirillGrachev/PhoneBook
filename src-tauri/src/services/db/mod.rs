@@ -78,6 +78,10 @@ pub use model::{AdDuplicateRecord, Employee, SearchPage, SearchParams, UserRecor
 /// time serialize on the shared `Mutex<Connection>`.
 const SEARCH_CACHE_LIMIT: usize = 64;
 
+/// Maximum avatar size served from the cache (2 MiB). Read queries bound the
+/// photo payload by this limit so an oversized blob is never fully allocated.
+pub const PHOTO_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Default)]
 struct SearchCache {
     entries: VecDeque<((u64, SearchParams), SearchPage)>,
@@ -105,11 +109,13 @@ impl SearchCache {
 
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// A shared guard orders snapshots and encrypted file replacements across clones.
+    flush_lock: Arc<Mutex<()>>,
     /// Encrypted container path; `None` for in-memory databases (tests) -
     /// there flush() does not write to disk.
     path: Option<PathBuf>,
-    /// AES-256 container key (zero in tests, unused).
-    key: [u8; 32],
+    /// AES-256 container key (zeroized on last drop; zero in tests, unused).
+    key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     search_generation: Arc<AtomicU64>,
     search_cache: Arc<Mutex<SearchCache>>,
     /// Read-only connections to the same shared-cache in-memory DB. Empty in
@@ -122,8 +128,9 @@ impl Clone for Db {
     fn clone(&self) -> Self {
         Self {
             conn: Arc::clone(&self.conn),
+            flush_lock: Arc::clone(&self.flush_lock),
             path: self.path.clone(),
-            key: self.key,
+            key: Arc::clone(&self.key),
             search_generation: Arc::clone(&self.search_generation),
             search_cache: Arc::clone(&self.search_cache),
             readers: Arc::clone(&self.readers),
@@ -198,8 +205,9 @@ impl Db {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            flush_lock: Arc::new(Mutex::new(())),
             path: Some(db_path.to_path_buf()),
-            key,
+            key: Arc::new(zeroize::Zeroizing::new(key)),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(readers)),
@@ -218,8 +226,9 @@ impl Db {
         schema::ensure_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            flush_lock: Arc::new(Mutex::new(())),
             path: None,
-            key: [0u8; 32],
+            key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(Vec::new())),
@@ -249,8 +258,9 @@ impl Db {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            flush_lock: Arc::new(Mutex::new(())),
             path: None,
-            key: [0u8; 32],
+            key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(readers)),
@@ -271,14 +281,30 @@ impl Db {
     /// Serialize the database, encrypt it, and atomically write the container.
     /// Called after every cache change; for in-memory databases (tests)
     /// this is a no-op.
-    fn flush(&self) -> Result<(), AppError> {
+    pub(crate) fn flush(&self) -> Result<(), AppError> {
+        self.flush_with(encryption::save)
+    }
+
+    fn flush_with(
+        &self,
+        save: impl FnOnce(&Path, &[u8; 32], &[u8]) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
+        // Lock order is flush_lock -> conn. All writers release conn before
+        // calling flush. Keep the guard through the encrypted replacement so
+        // an older snapshot cannot overwrite a newer one, and two saves cannot
+        // use the same temporary container concurrently within this Db.
+        let _flush = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut conn = self.lock();
         let bytes = encryption::serialize(&mut conn)?;
         drop(conn);
-        encryption::save(path, &self.key, &bytes)
+        // Searches and mutations are not blocked by encryption or disk I/O.
+        save(path, &self.key, &bytes)
     }
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A poisoned mutex (a panic in another command) must not crash

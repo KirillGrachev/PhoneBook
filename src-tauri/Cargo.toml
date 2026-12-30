@@ -39,6 +39,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 rusqlite = { version = "0.41", features = ["bundled", "backup", "serialize"] }
 # Cache encryption: AES-256-GCM (pure Rust, no OpenSSL/Perl/NASM).
 aes-gcm = "0.10"
+# Zeroize intermediate key material (hex key copies) when they go out of scope.
+zeroize = "1"
+# Parsing and validating LDAP server addresses (scheme, host, userinfo).
+url = "2"
 # Native LDAP client: PowerShell and the RSAT module are no longer needed.
 ldap3 = "0.11"
 # Parsing the external phone file (Yealink IPPhoneBook, XML): a streaming
@@ -57,6 +61,7 @@ getrandom = "0.2"
 # Windows -> Credential Manager, macOS -> Keychain, Linux -> kernel keyutils.
 keyring = { version = "3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
@@ -68,6 +73,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Controls",
     "Win32_Foundation",
     "Win32_Security_Cryptography",
+    "Win32_Security_Credentials",
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

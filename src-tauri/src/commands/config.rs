@@ -15,6 +15,87 @@ use crate::state::AppState;
 
 use super::run_blocking;
 
+/// Maximum allowed size for exchange file content (10 MiB).
+const MAX_EXCHANGE_CONTENT_SIZE: usize = 10 * 1024 * 1024;
+
+/// Validate that the exchange content does not exceed the size cap.
+/// Returns `Ok(())` if within limits, or an `AppError::Config` otherwise.
+fn check_exchange_content_size(content: &str) -> Result<(), AppError> {
+    if content.len() > MAX_EXCHANGE_CONTENT_SIZE {
+        return Err(AppError::Config(format!(
+            "содержимое файла превышает допустимый размер (максимум {} MiB)",
+            MAX_EXCHANGE_CONTENT_SIZE / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+/// Set owner-only permissions (0o600) on Unix; no-op on non-Unix platforms.
+#[cfg(unix)]
+fn set_owner_only_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+/// No-op on non-Unix platforms.
+#[cfg(not(unix))]
+fn set_owner_only_permissions(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Atomically write `content` to `path` with owner-only permissions (0o600 on Unix).
+///
+/// Writes to a temporary file in the same directory, syncs it, applies restrictive
+/// permissions before the file becomes visible at the target path, then atomically
+/// renames over the target. On any failure the temporary file is removed.
+fn write_owner_only_atomic(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let tmp_path = dir.join(temp_name()?);
+
+    let result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        set_owner_only_permissions(&tmp_path)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    result
+}
+
+/// Temporary file name: process id plus a 128-bit CSPRNG suffix (32 hex chars).
+///
+/// The suffix must carry full entropy. A pid + timestamp + weak-hash name was
+/// guessable (a local attacker could pre-create it to sabotage writes) and could
+/// collide, which would fail the write under `create_new`. 128 random bits make
+/// both impossible; `create_new` still rejects any pre-existing file.
+fn temp_name() -> std::io::Result<String> {
+    let mut random_bytes = [0u8; 16];
+    getrandom::getrandom(&mut random_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let suffix: String = random_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!(".tmp_{}.{}", std::process::id(), suffix))
+}
+
 /// Configuration loading. Passwords are not returned - only the `hasPassword` flag.
 ///
 /// Disk I/O is moved to the blocking task pool: Tauri v2 synchronous commands
@@ -44,10 +125,16 @@ pub async fn save_config(
 /// therefore also off the main thread.
 #[tauri::command]
 pub async fn set_ldap_password(
+    state: State<'_, AppState>,
     organization: String,
     password: Option<String>,
+    org: Option<LdapOrgInput>,
 ) -> Result<(), AppError> {
-    run_blocking(move || ConfigStore::set_password(&organization, password)).await
+    let config_dir = state.config_dir.clone();
+    run_blocking(move || {
+        ConfigStore::set_password_for_connection(&config_dir, &organization, password, org)
+    })
+    .await
 }
 
 /// Export organization groups to an exchange file: "Documents/KMARUDA Phonebook/
@@ -69,7 +156,7 @@ pub async fn export_org_groups_file(
         );
         let dir = share_dir(&app)?;
         let path = dir.join(SHARE_FILE_NAME);
-        std::fs::write(&path, file.render()?)?;
+        write_owner_only_atomic(&path, file.render()?.as_bytes())?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -82,6 +169,7 @@ pub async fn export_org_groups_file(
 /// (a pure function with unit tests); persistence - through the normal save_config.
 #[tauri::command]
 pub async fn parse_org_groups_file(content: String) -> Result<OrgGroupsShareFile, AppError> {
+    check_exchange_content_size(&content)?;
     run_blocking(move || OrgGroupsShareFile::parse(&content)).await
 }
 
@@ -152,7 +240,7 @@ pub async fn export_config_file(
         let file = ConfigShareFile::new(config);
         let dir = share_dir(&app)?;
         let path = dir.join(CONFIG_SHARE_FILE_NAME);
-        std::fs::write(&path, file.render()?)?;
+        write_owner_only_atomic(&path, file.render()?.as_bytes())?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -165,6 +253,7 @@ pub async fn export_config_file(
 /// through the normal save_config.
 #[tauri::command]
 pub async fn parse_config_file(content: String) -> Result<AppConfig, AppError> {
+    check_exchange_content_size(&content)?;
     run_blocking(move || ConfigShareFile::parse(&content)).await
 }
 
@@ -178,28 +267,44 @@ fn share_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
+
 /// Connection diagnostics: bind, rootDSE, sample employee selection.
 ///
 /// `passwordOverride` allows checking a password that is not saved yet;
 /// if it is not set, the organization's saved secret is used.
 #[tauri::command]
 pub async fn test_ldap_connection(
+    state: State<'_, AppState>,
     org: LdapOrgInput,
     password_override: Option<String>,
     connect_timeout_secs: Option<u32>,
     operation_timeout_secs: Option<u32>,
 ) -> Result<ConnectionTest, AppError> {
+    if org.allow_invalid_tls {
+        warn!(
+            organization = %org.organization,
+            "небезопасный TLS (allow_invalid_tls=true) — соединение без проверки сертификата"
+        );
+    }
+
     // keyring on first access may think for seconds — we do not block
     // the async-runtime and the main window thread.
-    let organization = org.organization.clone();
-    let stored_password =
-        run_blocking(move || Ok(ConfigStore::get_password(&organization))).await?;
-    let password = password_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .or(stored_password);
+    let password = match password_override
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        Some(password) => Some(password),
+        None if org.use_integrated_auth
+            || org.bind_dn.as_ref().is_none_or(|dn| dn.trim().is_empty()) =>
+        {
+            None
+        }
+        None => {
+            let config_dir = state.config_dir.clone();
+            let request = org.clone();
+            run_blocking(move || ConfigStore::password_for_diagnostic(&config_dir, request)).await?
+        }
+    };
 
     let credentials = DirectoryCredentials {
         ldap_url: org.ldap_url.as_str(),
@@ -213,4 +318,208 @@ pub async fn test_ldap_connection(
         operation_timeout_secs: u64::from(operation_timeout_secs.unwrap_or(30).clamp(1, 300)),
     };
     ldap::test_connection(credentials).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "kmaruda_test_{}_{}.{}",
+                std::process::id(),
+                nanos,
+                rand_suffix(),
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TestDir(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rand_suffix() -> u32 {
+        let mut bytes = [0u8; 4];
+        getrandom::getrandom(&mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn check_exchange_content_size_under_limit_is_ok() {
+        let content = "a".repeat(MAX_EXCHANGE_CONTENT_SIZE);
+        assert!(check_exchange_content_size(&content).is_ok());
+    }
+
+    #[test]
+    fn check_exchange_content_size_at_limit_is_ok() {
+        let content = "x".repeat(MAX_EXCHANGE_CONTENT_SIZE);
+        assert!(check_exchange_content_size(&content).is_ok());
+    }
+
+    #[test]
+    fn check_exchange_content_size_over_limit_returns_error() {
+        let content = "b".repeat(MAX_EXCHANGE_CONTENT_SIZE + 1);
+        let result = check_exchange_content_size(&content);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            AppError::Config(msg) => {
+                assert!(msg.contains("10 MiB"));
+            }
+            other => panic!("expected AppError::Config, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn check_exchange_content_size_empty_string_is_ok() {
+        assert!(check_exchange_content_size("").is_ok());
+    }
+
+    mod write_owner_only_atomic_tests {
+        use super::*;
+
+        #[test]
+        fn writes_content_correctly() {
+            let dir = TestDir::new();
+            let path = dir.path().join("output.json");
+            let content = b"{\"key\": \"value\"}";
+
+            write_owner_only_atomic(&path, content).unwrap();
+
+            let written = std::fs::read(&path).unwrap();
+            assert_eq!(written, content);
+        }
+
+        #[test]
+        fn overwrites_existing_file() {
+            let dir = TestDir::new();
+            let path = dir.path().join("existing.json");
+
+            std::fs::write(&path, b"old content").unwrap();
+            write_owner_only_atomic(&path, b"new content").unwrap();
+
+            let written = std::fs::read(&path).unwrap();
+            assert_eq!(written, b"new content");
+        }
+
+        #[test]
+        fn no_temp_files_left_after_success() {
+            let dir = TestDir::new();
+            let path = dir.path().join("clean.json");
+
+            write_owner_only_atomic(&path, b"hello").unwrap();
+
+            let entries: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].file_name().to_str().unwrap(), "clean.json");
+        }
+
+        #[test]
+        fn no_temp_files_left_after_failure() {
+            let dir = TestDir::new();
+            // Use a path where the parent doesn't exist to force failure.
+            let path = dir.path().join("nonexistent_dir").join("file.json");
+
+            let result = write_owner_only_atomic(&path, b"data");
+            assert!(result.is_err());
+
+            // No temp files should remain in the (non-existent) directory either,
+            // but verify the parent dir is untouched if it somehow exists.
+            let parent = path.parent().unwrap();
+            if parent.exists() {
+                let entries: Vec<_> = std::fs::read_dir(parent)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .collect();
+                assert!(entries.is_empty());
+            }
+        }
+
+        #[test]
+        fn empty_content_writes_ok() {
+            let dir = TestDir::new();
+            let path = dir.path().join("empty.json");
+
+            write_owner_only_atomic(&path, b"").unwrap();
+
+            let written = std::fs::read(&path).unwrap();
+            assert!(written.is_empty());
+        }
+
+        #[test]
+        fn temp_names_are_unique_and_have_full_entropy() {
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..10_000 {
+                let name = temp_name().unwrap();
+                let (_, suffix) = name.rsplit_once('.').expect("dotted name");
+                assert_eq!(suffix.len(), 32);
+                assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+                assert!(seen.insert(name.clone()), "temp name collision: {name}");
+            }
+        }
+
+        #[test]
+        fn concurrent_writers_to_same_target_leave_one_file() {
+            let dir = TestDir::new();
+            let path = dir.path().join("race.json");
+
+            let writers: Vec<std::thread::JoinHandle<std::io::Result<()>>> = (0..8)
+                .map(|writer_id| {
+                    let path = path.clone();
+                    std::thread::spawn(move || {
+                        let content = format!("writer-{writer_id}");
+                        write_owner_only_atomic(&path, content.as_bytes())
+                    })
+                })
+                .collect();
+
+            for handle in writers {
+                handle
+                    .join()
+                    .expect("writer thread panicked")
+                    .expect("write failed");
+            }
+
+            let entries: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].file_name().to_str().unwrap(), "race.json");
+
+            let written = std::fs::read(&path).unwrap();
+            assert!(written.starts_with(b"writer-"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sets_owner_only_permissions() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = TestDir::new();
+            let path = dir.path().join("secure.json");
+
+            write_owner_only_atomic(&path, b"data").unwrap();
+
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+    }
 }

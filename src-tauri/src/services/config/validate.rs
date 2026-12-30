@@ -1,6 +1,7 @@
 //! Validation and normalization of configuration input data.
 
 use crate::error::AppError;
+use url::Url;
 
 use super::model::{default_language, default_theme, LdapOrgConfig, LdapOrgInput, OrgGroup};
 
@@ -24,19 +25,7 @@ pub(super) fn validate_orgs(inputs: Vec<LdapOrgInput>) -> Result<Vec<LdapOrgConf
         }
 
         let ldap_url = input.ldap_url.trim().to_string();
-        let urls: Vec<&str> = ldap_url
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .collect();
-        if urls
-            .iter()
-            .any(|url| !(url.starts_with("ldap://") || url.starts_with("ldaps://")))
-        {
-            return Err(AppError::Validation(format!(
-                "Адрес сервера «{ldap_url}» должен начинаться с ldap:// или ldaps://"
-            )));
-        }
+        validate_ldap_urls(&ldap_url)?;
 
         configs.push(LdapOrgConfig {
             organization,
@@ -53,6 +42,50 @@ pub(super) fn validate_orgs(inputs: Vec<LdapOrgInput>) -> Result<Vec<LdapOrgConf
         });
     }
     Ok(configs)
+}
+
+fn validate_ldap_urls(ldap_url: &str) -> Result<(), AppError> {
+    let urls: Vec<&str> = ldap_url
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .collect();
+
+    for url in urls {
+        // Case-sensitive: the url crate lowercases schemes, so LDAP:// would
+        // pass Url::parse but must be rejected (strict prefix requirement).
+        if !(url.starts_with("ldap://") || url.starts_with("ldaps://")) {
+            return Err(AppError::Validation(
+                "Адрес сервера должен начинаться с ldap:// или ldaps://".into(),
+            ));
+        }
+
+        let parsed = Url::parse(url)
+            .map_err(|_| AppError::Validation("Некорректный адрес сервера LDAP".into()))?;
+
+        if parsed
+            .host()
+            .is_none_or(|host| matches!(host, url::Host::Domain(domain) if domain.is_empty()))
+        {
+            return Err(AppError::Validation(
+                "Адрес сервера должен содержать имя сервера".into(),
+            ));
+        }
+
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(AppError::Validation(
+                "Адрес сервера не должен содержать логин или пароль".into(),
+            ));
+        }
+
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(AppError::Validation(
+                "Адрес сервера не должен содержать параметры запроса или фрагмент".into(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 pub(super) fn normalize_theme(value: &str) -> String {
@@ -205,5 +238,89 @@ mod tests {
             None
         );
         assert_eq!(resolve_enterprise_group_id(&groups, None), None);
+    }
+
+    #[test]
+    fn validates_ldap_urls_scheme_and_host() {
+        // Valid URLs pass
+        assert!(validate_ldap_urls("ldap://dc.kmaruda.ru").is_ok());
+        assert!(validate_ldap_urls("ldaps://dc1:636").is_ok());
+        assert!(validate_ldap_urls("ldap://[::1]:389").is_ok());
+        assert!(validate_ldap_urls("").is_ok());
+
+        // Uppercase scheme rejected (case-sensitive prefix check)
+        assert!(validate_ldap_urls("LDAP://dc").is_err());
+
+        // Non-LDAP schemes rejected
+        assert!(validate_ldap_urls("http://dc").is_err());
+        assert!(validate_ldap_urls("https://dc").is_err());
+
+        // Missing host rejected
+        assert!(validate_ldap_urls("ldap://").is_err());
+        assert!(validate_ldap_urls("ldap:///foo").is_err());
+
+        // Userinfo rejected
+        assert!(validate_ldap_urls("ldap://user:pass@dc").is_err());
+        assert!(validate_ldap_urls("ldap://user@dc").is_err());
+
+        // Multiple URLs validated (comma/semicolon separated)
+        assert!(validate_ldap_urls("ldap://dc1, ldaps://dc2:636").is_ok());
+        assert!(validate_ldap_urls("ldap://dc1; ldap://").is_err());
+    }
+
+    #[test]
+    fn rejects_url_with_password_and_error_does_not_leak_it() {
+        let err = validate_ldap_urls("ldap://admin:s3cr3tP@ssw0rd@dc.kmaruda.ru")
+            .expect_err("must reject");
+        let msg = format!("{err}");
+        assert!(
+            !msg.contains("s3cr3tP@ssw0rd"),
+            "error message must not contain the password, got: {msg}"
+        );
+        assert!(
+            !msg.contains("admin:s3cr3tP@ssw0rd"),
+            "error message must not contain userinfo, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn rejects_url_with_query_and_fragment() {
+        let err =
+            validate_ldap_urls("ldap://dc.kmaruda.ru?attr=uid").expect_err("must reject query");
+        let msg = format!("{err}");
+        assert!(
+            !msg.contains("dc.kmaruda.ru"),
+            "error message must not contain the host, got: {msg}"
+        );
+
+        let err2 =
+            validate_ldap_urls("ldap://dc.kmaruda.ru#section").expect_err("must reject fragment");
+        let msg2 = format!("{err2}");
+        assert!(
+            !msg2.contains("dc.kmaruda.ru"),
+            "error message must not contain the host, got: {msg2}"
+        );
+    }
+
+    #[test]
+    fn error_messages_never_echo_raw_url() {
+        // Scheme error
+        let err = validate_ldap_urls("http://user:secret@dc").expect_err("must reject");
+        let msg = format!("{err}");
+        assert!(
+            !msg.contains("secret"),
+            "scheme error must not leak password"
+        );
+        assert!(!msg.contains("user"), "scheme error must not leak username");
+
+        // Parse error (uppercase scheme)
+        let err2 = validate_ldap_urls("LDAP://dc").expect_err("must reject");
+        let msg2 = format!("{err2}");
+        assert!(!msg2.contains("LDAP"), "parse error must not echo input");
+
+        // Host error
+        let err3 = validate_ldap_urls("ldap://").expect_err("must reject");
+        let msg3 = format!("{err3}");
+        assert!(!msg3.is_empty(), "host error must have a message");
     }
 }

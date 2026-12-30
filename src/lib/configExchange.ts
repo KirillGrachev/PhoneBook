@@ -100,7 +100,13 @@ export function parseConfigFileContent(content: string, errorMessage: string): A
     throw new ConfigFileError(errorMessage);
   }
   const file = raw as Record<string, unknown>;
-  if (file.format !== CONFIG_FILE_FORMAT || typeof file.version !== 'number' || file.version > CONFIG_FILE_VERSION) {
+  if (
+    file.format !== CONFIG_FILE_FORMAT ||
+    typeof file.version !== 'number' ||
+    !Number.isInteger(file.version) ||
+    file.version < 1 ||
+    file.version > CONFIG_FILE_VERSION
+  ) {
     throw new ConfigFileError(errorMessage);
   }
   const config = file.config;
@@ -117,10 +123,16 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
     value === 'light' || value === 'dark' || value === 'system' ? value : 'system';
   const language = (value: unknown): LanguageCode => (value === 'ru' ? 'ru' : 'en');
   const bool = (value: unknown, fallback: boolean): boolean => (typeof value === 'boolean' ? value : fallback);
-  const num = (value: unknown, fallback: number): number => (typeof value === 'number' ? value : fallback);
+  // Bounds mirror the backend clamps (sync 1..168 h, LDAP timeouts 1..300 s);
+  // Number.isFinite also rejects NaN and Infinity (JSON 1e400).
+  const num = (value: unknown, fallback: number, min: number, max: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max ? value : fallback;
   const strList = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 
+  // Security: imported configs must not silently enable insecure TLS.
+  // allowInvalidTls is forced to false regardless of the file content,
+  // and hasPassword is always false (secrets are never transferred).
   const ldapConfigs: LdapOrgConfigDto[] = Array.isArray(raw.ldapConfigs)
     ? raw.ldapConfigs
         .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
@@ -130,9 +142,9 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
           baseDn: str(org.baseDn, ''),
           bindDn: typeof org.bindDn === 'string' ? org.bindDn : null,
           useStartTls: bool(org.useStartTls, false),
-          allowInvalidTls: bool(org.allowInvalidTls, false),
+          allowInvalidTls: false, // always reject invalid TLS on import
           useIntegratedAuth: bool(org.useIntegratedAuth, true),
-          hasPassword: false,
+          hasPassword: false, // passwords are never transferred via exchange files
         }))
     : [];
 
@@ -146,6 +158,15 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
         }))
     : [];
 
+  // Preserve external phonebook paths for inspection but force enabled=false.
+  // The user must manually enable external file reading after import;
+  // imported configs cannot silently activate automatic external-file reads.
+  const externalPhonebookPaths = Array.isArray(raw.externalPhonebookPaths)
+    ? raw.externalPhonebookPaths.filter((path): path is string => typeof path === 'string')
+    : typeof raw.externalPhonebookPath === 'string'
+      ? [raw.externalPhonebookPath]
+      : [];
+
   return {
     theme: theme(raw.theme),
     language: language(raw.language),
@@ -155,9 +176,9 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
     testMode: bool(raw.testMode, false),
     animationsEnabled: bool(raw.animationsEnabled, true),
     showAvatars: bool(raw.showAvatars, true),
-    syncIntervalHours: num(raw.syncIntervalHours, 24),
-    ldapConnectTimeoutSecs: num(raw.ldapConnectTimeoutSecs, 15),
-    ldapOperationTimeoutSecs: num(raw.ldapOperationTimeoutSecs, 30),
+    syncIntervalHours: num(raw.syncIntervalHours, 24, 1, 168),
+    ldapConnectTimeoutSecs: num(raw.ldapConnectTimeoutSecs, 15, 1, 300),
+    ldapOperationTimeoutSecs: num(raw.ldapOperationTimeoutSecs, 30, 1, 300),
     hideEmptyContacts: bool(raw.hideEmptyContacts, true),
     emailOverrides:
       typeof raw.emailOverrides === 'object' && raw.emailOverrides !== null
@@ -173,12 +194,8 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
     managed: bool(raw.managed, false),
     managedProfile: typeof raw.managedProfile === 'string' ? raw.managedProfile : null,
     managedRevision: typeof raw.managedRevision === 'number' ? raw.managedRevision : null,
-    externalPhonebookPaths: Array.isArray(raw.externalPhonebookPaths)
-      ? raw.externalPhonebookPaths.filter((path): path is string => typeof path === 'string')
-      : typeof raw.externalPhonebookPath === 'string'
-        ? [raw.externalPhonebookPath]
-        : [],
-    externalPhonebookEnabled: bool(raw.externalPhonebookEnabled, false),
+    externalPhonebookPaths,
+    externalPhonebookEnabled: false, // always disabled on import; user enables manually
     externalHideAdDuplicates: bool(raw.externalHideAdDuplicates, true),
     externalPhonebookIntervals:
       typeof raw.externalPhonebookIntervals === 'object' && raw.externalPhonebookIntervals !== null
