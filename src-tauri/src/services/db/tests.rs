@@ -394,6 +394,92 @@ fn sync_meta_tracks_success_and_errors() {
 }
 
 #[test]
+fn concurrent_flushes_keep_newest_snapshot() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::thread;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let mut db = Db::open_in_memory().expect("test db");
+    // All saves below use the injected in-memory sink; this path is never opened.
+    db.path = Some(PathBuf::from("synthetic-flush-test.db"));
+    db.lock()
+        .execute_batch(
+            "CREATE TABLE flush_probe(value INTEGER); INSERT INTO flush_probe VALUES (1);",
+        )
+        .expect("seed");
+
+    let (old_ready_tx, old_ready_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let (saved_tx, saved_rx) = channel::<Vec<u8>>();
+
+    let first_db = db.clone();
+    let first_saved = saved_tx.clone();
+    let first = thread::spawn(move || {
+        first_db.flush_with(|_, _, bytes| {
+            old_ready_tx.send(()).expect("old snapshot");
+            release_rx.recv_timeout(DEADLINE).expect("release old save");
+            first_saved.send(bytes.to_vec()).expect("save old");
+            Ok(())
+        })
+    });
+    old_ready_rx.recv_timeout(DEADLINE).expect("first captured");
+
+    // The writer's connection is available even while the first save is paused.
+    {
+        let conn = db.conn.try_lock().expect("save must not hold SQLite lock");
+        conn.execute("UPDATE flush_probe SET value = 2", [])
+            .expect("new committed data");
+    }
+    let guard_is_held = db.flush_lock.try_lock().is_err();
+
+    let second_db = db.clone();
+    let (second_ready_tx, second_ready_rx) = channel();
+    let second = thread::spawn(move || {
+        second_ready_tx.send(()).expect("second started");
+        second_db.flush_with(|_, _, bytes| {
+            saved_tx.send(bytes.to_vec()).expect("save new");
+            Ok(())
+        })
+    });
+    second_ready_rx
+        .recv_timeout(DEADLINE)
+        .expect("second started");
+
+    // Capture a possible early write before releasing the first one; always
+    // release and join both threads before asserting to avoid stranded tests.
+    let early = saved_rx.recv_timeout(Duration::from_millis(150));
+    release_tx.send(()).expect("release");
+    first.join().expect("first thread").expect("first flush");
+    second.join().expect("second thread").expect("second flush");
+    assert!(guard_is_held, "the guard must be shared between clones");
+    assert!(matches!(early, Err(RecvTimeoutError::Timeout)));
+    let snapshots: Vec<_> = saved_rx.try_iter().collect();
+    assert_eq!(snapshots.len(), 2);
+
+    let read_value = |bytes: &[u8]| {
+        let mut restored = Connection::open_in_memory().expect("restore db");
+        encryption::restore(&mut restored, bytes).expect("restore synthetic snapshot");
+        restored
+            .query_row("SELECT value FROM flush_probe", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("restored value")
+    };
+    assert_eq!(read_value(&snapshots[0]), 1);
+    assert_eq!(read_value(&snapshots[1]), 2);
+}
+
+#[test]
+fn failed_flush_does_not_block_the_next_save() {
+    let mut db = Db::open_in_memory().expect("test db");
+    db.path = Some(PathBuf::from("synthetic-flush-test.db"));
+    assert!(db
+        .flush_with(|_, _, _| Err(AppError::Internal("synthetic save failure".into())))
+        .is_err());
+    db.flush_with(|_, _, _| Ok(())).expect("retry can save");
+}
+
+#[test]
 fn shared_cache_serialize_restore_roundtrip() {
     let flags = OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -513,6 +599,7 @@ fn reader_without_schema_falls_back_to_main_connection() {
     let base = sample_db();
     let db = Db {
         conn: Arc::clone(&base.conn),
+        flush_lock: Arc::clone(&base.flush_lock),
         path: None,
         key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
         search_generation: Arc::new(AtomicU64::new(0)),
@@ -864,6 +951,7 @@ fn encrypted_container_full_lifecycle() {
     encryption::restore(&mut conn, &restored).expect("restore");
     let db2 = Db {
         conn: Arc::new(Mutex::new(conn)),
+        flush_lock: Arc::new(Mutex::new(())),
         path: Some(path.clone()),
         key: Arc::new(zeroize::Zeroizing::new(key)),
         search_generation: Arc::new(AtomicU64::new(0)),
@@ -897,6 +985,7 @@ fn encrypted_container_full_lifecycle() {
             encryption::restore(&mut conn, &bytes).expect("restore");
             let db3 = Db {
                 conn: Arc::new(Mutex::new(conn)),
+                flush_lock: Arc::new(Mutex::new(())),
                 path: None,
                 key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
                 search_generation: Arc::new(AtomicU64::new(0)),
@@ -1901,6 +1990,7 @@ fn deferred_org_write_does_not_persist_until_flush() {
     }
     let db2 = Db {
         conn: std::sync::Arc::new(std::sync::Mutex::new(conn2)),
+        flush_lock: Arc::new(Mutex::new(())),
         path: Some(path.clone()),
         key: std::sync::Arc::new(zeroize::Zeroizing::new(key)),
         search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1931,6 +2021,7 @@ fn deferred_org_write_does_not_persist_until_flush() {
     }
     let verify_db = Db {
         conn: std::sync::Arc::new(std::sync::Mutex::new(verify_conn)),
+        flush_lock: Arc::new(Mutex::new(())),
         path: None,
         key: std::sync::Arc::new(zeroize::Zeroizing::new(key)),
         search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),

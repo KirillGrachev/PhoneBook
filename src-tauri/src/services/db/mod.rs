@@ -109,6 +109,8 @@ impl SearchCache {
 
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// A shared guard orders snapshots and encrypted file replacements across clones.
+    flush_lock: Arc<Mutex<()>>,
     /// Encrypted container path; `None` for in-memory databases (tests) -
     /// there flush() does not write to disk.
     path: Option<PathBuf>,
@@ -126,6 +128,7 @@ impl Clone for Db {
     fn clone(&self) -> Self {
         Self {
             conn: Arc::clone(&self.conn),
+            flush_lock: Arc::clone(&self.flush_lock),
             path: self.path.clone(),
             key: Arc::clone(&self.key),
             search_generation: Arc::clone(&self.search_generation),
@@ -202,6 +205,7 @@ impl Db {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            flush_lock: Arc::new(Mutex::new(())),
             path: Some(db_path.to_path_buf()),
             key: Arc::new(zeroize::Zeroizing::new(key)),
             search_generation: Arc::new(AtomicU64::new(0)),
@@ -222,6 +226,7 @@ impl Db {
         schema::ensure_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            flush_lock: Arc::new(Mutex::new(())),
             path: None,
             key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
@@ -253,6 +258,7 @@ impl Db {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            flush_lock: Arc::new(Mutex::new(())),
             path: None,
             key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
@@ -276,13 +282,29 @@ impl Db {
     /// Called after every cache change; for in-memory databases (tests)
     /// this is a no-op.
     pub(crate) fn flush(&self) -> Result<(), AppError> {
+        self.flush_with(encryption::save)
+    }
+
+    fn flush_with(
+        &self,
+        save: impl FnOnce(&Path, &[u8; 32], &[u8]) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
+        // Lock order is flush_lock -> conn. All writers release conn before
+        // calling flush. Keep the guard through the encrypted replacement so
+        // an older snapshot cannot overwrite a newer one, and two saves cannot
+        // use the same temporary container concurrently within this Db.
+        let _flush = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut conn = self.lock();
         let bytes = encryption::serialize(&mut conn)?;
         drop(conn);
-        encryption::save(path, &self.key, &bytes)
+        // Searches and mutations are not blocked by encryption or disk I/O.
+        save(path, &self.key, &bytes)
     }
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A poisoned mutex (a panic in another command) must not crash

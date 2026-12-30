@@ -12,5 +12,4 @@ ignore = [
     "RUSTSEC-2026-0371", # zbus_names, Linux-only
     "RUSTSEC-2026-0370", # zvariant, Linux-only
     "RUSTSEC-2026-0372", # zvariant_derive, Linux-only
-    "RUSTSEC-2026-0724", # zbus 5.19, Linux-only tauri-plugin-single-instance; no stable plugin fix
 ]

@@ -7,6 +7,16 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- LDAP passwords are bound to the exact connection identity. After updating, enter saved service-account passwords again; legacy name-only credentials are never reused automatically. Windows-session authentication is unaffected. Managed service-account profiles offer password-only re-entry without unlocking connection settings.
+- Windows uninstall removes only owned generic PhoneBook credentials, using the native credential API instead of command output.
+- Oversized encrypted configurations are rejected before replacing the current file.
+- Updated vulnerable npm and Rust dependencies; PRs now run OSV checks before release.
+- Release publishing requires a matching version tag on main, successful CI and OSV checks for that commit, and a new release version. Existing releases are never overwritten.
+- Serialized encrypted cache writes preserve the newest committed data; deduplication invalidates stale search results.
+
+- vCard exports now escape all CR/LF variants, discard malformed UID values and omit directory-based fallback ids in desktop and demo modes.
+- Contact diagnostic events retain only action flags/counts; employee identifiers, names, email addresses, phone numbers, target URLs, duplicate names and raw error text are no longer recorded.
+
 - The encrypted cache write is now an atomic rename with a single retry; if the
   replacement still fails, the temporary container is removed, so a stale
   `.enctmp` file never survives a failed save.

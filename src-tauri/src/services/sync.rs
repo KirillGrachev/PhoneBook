@@ -256,7 +256,7 @@ impl SyncManager {
         for org in orgs {
             self.sync_org(
                 app,
-                &state.db,
+                &state,
                 org,
                 force,
                 config.ldap_connect_timeout_secs,
@@ -288,12 +288,13 @@ impl SyncManager {
     async fn sync_org(
         &self,
         app: &AppHandle,
-        db: &Db,
+        state: &AppState,
         org: &LdapOrgConfig,
         force: bool,
         connect_timeout_secs: u32,
         operation_timeout_secs: u32,
     ) {
+        let db = &state.db;
         let name = org.organization.clone();
         emit(
             app,
@@ -338,19 +339,26 @@ impl SyncManager {
         };
         let filter = ldap::user_filter_since(since);
 
-        let password_org = name.clone();
-        let password =
-            match tokio::task::spawn_blocking(move || ConfigStore::get_password(&password_org))
-                .await
-            {
-                Ok(password) => password,
-                Err(error) => {
-                    let error = AppError::Internal(format!("keyring: {error}"));
-                    report_failure(app, db, &name, &error).await;
-                    self.set_org_running(&name, false);
-                    return;
-                }
-            };
+        let saved_connection = org.clone();
+        let config_dir = state.config_dir.clone();
+        let password = match tokio::task::spawn_blocking(move || {
+            ConfigStore::password_for_saved_identity(&config_dir, &saved_connection)
+        })
+        .await
+        {
+            Ok(Ok(password)) => password,
+            Ok(Err(error)) => {
+                report_failure(app, db, &name, &error).await;
+                self.set_org_running(&name, false);
+                return;
+            }
+            Err(error) => {
+                let error = AppError::Internal(format!("keyring: {error}"));
+                report_failure(app, db, &name, &error).await;
+                self.set_org_running(&name, false);
+                return;
+            }
+        };
         let credentials = DirectoryCredentials {
             ldap_url: org.ldap_url.as_str(),
             base_dn: org.base_dn.as_str(),

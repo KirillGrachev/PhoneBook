@@ -1,10 +1,3 @@
-# cargo-audit suppressions mirror deny.toml and osv-scanner.toml.
+# No active vulnerability suppressions.
 [advisories]
-ignore = [
-    # zbus 5.19.0 is the Linux-only D-Bus dependency of
-    # tauri-plugin-single-instance 2.5.5. The fixed zbus 6.9.0 requires a
-    # plugin release that is not available for stable Tauri 2; the current
-    # 3.0 alpha targets Tauri 3. This is a local D-Bus DoS on Linux and the
-    # release target is Windows. Re-evaluate when the stable plugin updates.
-    "RUSTSEC-2026-0724",
-]
+ignore = []

@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { isTauri } from '@/api/backend';
 import { useAppStore } from '@/store/useAppStore';
 
+import { ManagedCredentialPanel } from './components/ManagedCredentialPanel';
 import { SettingsAboutView } from './components/SettingsAboutView';
 import { SettingsAdView } from './components/SettingsAdView';
 import { SettingsExternalView } from './components/SettingsExternalView';
@@ -59,6 +60,8 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
   const { t } = useTranslation();
   const managed = useAppStore((state) => state.managed);
   const managedProfile = useAppStore((state) => state.managedProfile);
+  const ldapConfigs = useAppStore((state) => state.ldapConfigs);
+  const setLdapConfigs = useAppStore((state) => state.setLdapConfigs);
   const [searchParams, setSearchParams] = useSearchParams();
   const [view, setViewState] = useState<SettingsView>(() => parseView(searchParams.get('view')));
 
@@ -128,6 +131,9 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
             {/* The section switches instantly, without animation: the settings screen
               must not "rise" or flicker during navigation. */}
             <div className="flex flex-col">
+              {view === 'main' && managed && isTauri() && (
+                <ManagedCredentialPanel managed={managed} configs={ldapConfigs} onSaved={setLdapConfigs} />
+              )}
               {view === 'main' && <SettingsMainView onNavigate={setView} />}
               {view === 'interface' && <SettingsInterfaceView />}
               {/* The external phone file is a desktop build feature: in the browser

@@ -49,13 +49,12 @@ pub fn generate(contact: &VCardInput) -> String {
     lines.push("BEGIN:VCARD".to_string());
     lines.push("VERSION:3.0".to_string());
 
-    if let Some(uid) = contact
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
+    if let Some(uid) =
+        contact.id.as_deref().map(str::trim).filter(|id| {
+            !id.is_empty() && !id.starts_with("dn:") && !id.chars().any(char::is_control)
+        })
     {
-        lines.push(format!("UID:{uid}"));
+        lines.push(format!("UID:{}", escape(uid)));
     }
 
     let full_name = contact.full_name.trim();
@@ -137,13 +136,21 @@ pub fn generate(contact: &VCardInput) -> String {
 /// Escaping vCard special characters.
 pub fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '\\' => out.push_str("\\\\"),
             ';' => out.push_str("\\;"),
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
-            '\r' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
+            '\t' => out.push(' '),
+            ch if ch.is_control() => {}
             _ => out.push(ch),
         }
     }
@@ -252,6 +259,39 @@ mod tests {
     fn escapes_special_characters() {
         assert_eq!(escape(r"a\b;c,d"), r"a\\b\;c\,d");
         assert_eq!(escape("line1\nline2"), r"line1\nline2");
+    }
+
+    #[test]
+    fn normalizes_line_endings_and_control_chars() {
+        assert_eq!(
+            escape("first\r\nsecond\rthird\nfourth\tfifth\u{0000}\u{0085}"),
+            r"first\nsecond\nthird\nfourth fifth"
+        );
+    }
+
+    #[test]
+    fn never_emits_directory_or_malformed_uids_as_content_lines() {
+        let mut sample = input();
+        sample.full_name = "Example Person".into();
+        sample.email = Some("person@example.test".into());
+        for uid in [
+            "dn:OU=Example",
+            "sample\r\nX-UNEXPECTED:value",
+            "sample\rX-UNEXPECTED:value",
+        ] {
+            sample.id = Some(uid.into());
+            let result = generate(&sample);
+            assert!(!result.contains("UID:"));
+            assert!(!result.contains("X-UNEXPECTED:"));
+            assert!(result.contains("EMAIL;TYPE=INTERNET:person@example.test"));
+        }
+        sample.id = Some("sample;1,2".into());
+        assert!(generate(&sample).contains(r"UID:sample\;1\,2"));
+        sample.organization = None;
+        sample.department = Some("one\rtwo\r\nthree\nfour\u{0000}".into());
+        let result = generate(&sample);
+        assert!(result.contains(r"ORG:;one\ntwo\nthree\nfour"));
+        assert!(!result.replace("\r\n", "").contains(['\r', '\n', '\0']));
     }
 
     #[test]

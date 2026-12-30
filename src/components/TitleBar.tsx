@@ -39,7 +39,7 @@ export function TitleBar({ title }: TitleBarProps) {
     window
       .isMaximized()
       .then(setMaximized)
-      .catch((error) => logFrontend('warn', 'titlebar', `isMaximized: ${String(error)}`));
+      .catch(() => logFrontend('warn', 'titlebar', 'isMaximized'));
 
     window
       .onResized(() => {
@@ -55,7 +55,7 @@ export function TitleBar({ title }: TitleBarProps) {
           unlisten = fn;
         }
       })
-      .catch((error) => logFrontend('warn', 'titlebar', `onResized: ${String(error)}`));
+      .catch(() => logFrontend('warn', 'titlebar', 'onResized'));
 
     return () => {
       disposed = true;
@@ -76,8 +76,7 @@ export function TitleBar({ title }: TitleBarProps) {
   }
 
   const window = getCurrentWindow();
-  const run = (action: Promise<unknown>) =>
-    action.catch((error) => logFrontend('error', 'titlebar', `window action: ${String(error)}`));
+  const run = (action: Promise<unknown>) => action.catch(() => logFrontend('error', 'titlebar', 'window-action'));
 
   return (
     <div className="relative h-[32px] bg-surface shrink-0 z-[60] flex items-center justify-between select-none border-b border-border">

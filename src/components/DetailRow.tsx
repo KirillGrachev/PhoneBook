@@ -32,7 +32,7 @@ export function DetailRow({
   const { t } = useTranslation();
   const handleClick = onClick
     ? () => {
-        devLog('navigate', { label, value: value ?? null });
+        devLog('navigate', { hasValue: Boolean(value) });
         onClick();
       }
     : undefined;

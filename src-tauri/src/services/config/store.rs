@@ -8,17 +8,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use getrandom::getrandom;
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
 
 use super::crypto;
-use super::model::{AppConfig, SaveConfigRequest};
+use super::model::{AppConfig, LdapOrgConfig, LdapOrgInput, SaveConfigRequest};
 use super::validate::{
     normalize_language, normalize_theme, resolve_enterprise_group_id, validate_org_groups,
     validate_orgs,
@@ -26,8 +28,11 @@ use super::validate::{
 
 const CONFIG_FILE: &str = "config.json";
 /// The keyring service is shared by all application secrets: LDAP passwords
-/// (`ldap:<org>`) and the cache encryption key (`db-key`, see `db::encryption`).
+/// (`ldap2:<identity hash>`) and the cache encryption key (`db-key`).
 pub(crate) const KEYRING_SERVICE: &str = "kmaruda-phonebook";
+
+// Serialize config changes and credential reads/writes; no LDAP I/O under this guard.
+static CONFIG_CREDENTIAL_LOCK: Mutex<()> = Mutex::new(());
 
 const MAX_EXTERNAL_PATHS: usize = 100;
 const MAX_EXTERNAL_PATH_CHARS: usize = 4096;
@@ -59,7 +64,6 @@ impl ConfigStore {
         config.managed = false;
         config.managed_profile = None;
         config.managed_revision = None;
-        Self::attach_password_flags(&mut config);
         if plaintext_on_disk {
             // One-time migration writes the local config, not the managed
             // overlay: the embedded profile must never leak into config.json.
@@ -73,21 +77,39 @@ impl ConfigStore {
         Ok(config)
     }
 
-    fn is_plaintext(path: &Path) -> Result<bool, AppError> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(!bytes.is_empty() && !crypto::is_encrypted(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
+    // Read a bounded number of bytes before allocating or decoding the file.
+    // Legacy plaintext must fit the future encrypted container as well.
+    fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take(crypto::MAX_CONTAINER_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        let limit = if crypto::is_encrypted(&bytes) {
+            crypto::MAX_CONTAINER_BYTES
+        } else {
+            crypto::MAX_PLAINTEXT_BYTES
+        };
+        if bytes.len() > limit {
+            return Err(AppError::Config(
+                "config file exceeds the maximum size".into(),
+            ));
         }
+        Ok(Some(std::mem::take(&mut *bytes)))
+    }
+
+    fn is_plaintext(path: &Path) -> Result<bool, AppError> {
+        Ok(Self::read_bounded(path)?
+            .map(Zeroizing::new)
+            .is_some_and(|bytes| !bytes.is_empty() && !crypto::is_encrypted(&bytes)))
     }
 
     pub(super) fn load_from_disk(path: &Path) -> Result<AppConfig, AppError> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(AppConfig::default());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = Self::read_bounded(path)? else {
+            return Ok(AppConfig::default());
         };
         let plain = if crypto::is_encrypted(&bytes) {
             match crypto::config_key(path)
@@ -142,13 +164,16 @@ impl ConfigStore {
 
     fn attach_password_flags(config: &mut AppConfig) {
         for org in &mut config.ldap_configs {
-            org.has_password = Self::get_password(&org.organization).is_some();
+            org.has_password = Self::bound_password_flag(org);
         }
     }
 
     /// Configuration validation and atomic save.
     /// Returns the saved configuration (with up-to-date `hasPassword`).
     pub fn save(dir: &Path, request: SaveConfigRequest) -> Result<AppConfig, AppError> {
+        let _guard = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
         let path = Self::config_path(dir);
         let previous = Self::load_from_disk(&path)?;
 
@@ -164,19 +189,6 @@ impl ConfigStore {
             request.external_phonebook_intervals,
             &external_phonebook_paths,
         );
-
-        // Secrets of deleted organizations must not remain in the keyring.
-        let kept: Vec<&str> = ldap_configs
-            .iter()
-            .map(|o| o.organization.as_str())
-            .collect();
-        for old in &previous.ldap_configs {
-            if !kept.contains(&old.organization.as_str())
-                && Self::delete_password(&old.organization).is_some()
-            {
-                info!(organization = %old.organization, "удалён секрет удалённой организации");
-            }
-        }
 
         let mut config = AppConfig {
             theme: normalize_theme(&request.theme),
@@ -212,6 +224,20 @@ impl ConfigStore {
         }
 
         Self::write_atomic(&path, &config)?;
+
+        // Only after the config is committed, discard credentials tied to
+        // removed or changed connections. Legacy name-only keys are never read.
+        for old in &previous.ldap_configs {
+            if !config
+                .ldap_configs
+                .iter()
+                .any(|current| same_connection(old, current))
+            {
+                Self::delete_bound_password(old);
+            }
+        }
+        Self::attach_password_flags(&mut config);
+
         Ok(config)
     }
 
@@ -242,6 +268,9 @@ impl ConfigStore {
         disk.managed = false;
         disk.managed_profile = None;
         disk.managed_revision = None;
+        for connection in &mut disk.ldap_configs {
+            connection.has_password = false;
+        }
         let json = Zeroizing::new(
             serde_json::to_vec_pretty(&disk)
                 .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))?,
@@ -274,52 +303,235 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// keyring entry for an organization's LDAP secret (`ldap:<org>`).
-    fn entry(organization: &str) -> Option<keyring::Entry> {
-        keyring::Entry::new(KEYRING_SERVICE, &format!("ldap:{organization}")).ok()
+    fn entry(connection: &LdapOrgConfig) -> Result<keyring::Entry, AppError> {
+        keyring::Entry::new(KEYRING_SERVICE, &credential_user(connection))
+            .map_err(|_| AppError::Config("Credential store unavailable".into()))
     }
 
-    /// `Some(password)` - set/update; `None` - delete the secret.
-    pub fn set_password(organization: &str, password: Option<String>) -> Result<(), AppError> {
-        let organization = organization.trim();
-        if organization.is_empty() {
-            return Err(AppError::Validation(
-                "Секрет можно сохранить только для организации с непустым названием".into(),
-            ));
+    fn bound_password_flag(connection: &LdapOrgConfig) -> bool {
+        #[cfg(test)]
+        {
+            let _ = connection;
+            false
         }
-        let Some(entry) = Self::entry(organization) else {
-            return Err(AppError::Config(
-                "Системное хранилище секретов недоступно на этой платформе".into(),
+        #[cfg(not(test))]
+        {
+            if connection.use_integrated_auth
+                || connection
+                    .bind_dn
+                    .as_ref()
+                    .is_none_or(|dn| dn.trim().is_empty())
+            {
+                return false;
+            }
+            Self::entry(connection)
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .map(Zeroizing::new)
+                .is_some()
+        }
+    }
+
+    fn delete_entry(entry: keyring::Entry) -> Result<(), AppError> {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(AppError::Config(
+                "Could not clear the saved LDAP password".into(),
+            )),
+        }
+    }
+
+    fn delete_bound_password(connection: &LdapOrgConfig) {
+        #[cfg(test)]
+        let _ = connection;
+        #[cfg(not(test))]
+        if Self::entry(connection)
+            .and_then(Self::delete_entry)
+            .is_err()
+        {
+            warn!("failed to remove obsolete bound LDAP credential");
+        }
+    }
+
+    /// Find a requested connection in the effective saved config. A display
+    /// name by itself never authorizes reuse of an existing credential.
+    fn matching_saved_connection(
+        dir: &Path,
+        org: LdapOrgInput,
+    ) -> Result<Option<LdapOrgConfig>, AppError> {
+        let requested = validate_orgs(vec![org])?.remove(0);
+        Self::matching_saved_identity(dir, &requested)
+    }
+
+    fn matching_saved_identity(
+        dir: &Path,
+        requested: &LdapOrgConfig,
+    ) -> Result<Option<LdapOrgConfig>, AppError> {
+        let mut current = Self::load_from_disk(&Self::config_path(dir))?;
+        if let Some(profile) = super::embedded::profile() {
+            apply_managed(&mut current, profile);
+        }
+        Ok(find_saved_identity(&current.ldap_configs, requested).cloned())
+    }
+
+    pub fn password_for_diagnostic(
+        dir: &Path,
+        org: LdapOrgInput,
+    ) -> Result<Option<String>, AppError> {
+        let requested = validate_orgs(vec![org])?.remove(0);
+        Self::password_for_saved_identity(dir, &requested)
+    }
+
+    pub fn password_for_saved_identity(
+        dir: &Path,
+        requested: &LdapOrgConfig,
+    ) -> Result<Option<String>, AppError> {
+        let _guard = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let Some(saved) = Self::matching_saved_identity(dir, requested)? else {
+            // A stale sync snapshot or unsaved diagnostic may not borrow a
+            // password belonging to the current connection.
+            return Err(AppError::Validation(
+                "Save the LDAP connection before using its saved password".into(),
             ));
         };
-        match password {
-            Some(pw) if !pw.is_empty() => entry.set_password(&pw).map_err(|e| {
-                AppError::Config(format!(
-                    "не удалось сохранить пароль в системном хранилище: {e}"
-                ))
-            }),
-            _ => {
-                Self::delete_password(organization);
-                Ok(())
-            }
+        if saved.use_integrated_auth || saved.bind_dn.as_ref().is_none_or(|dn| dn.trim().is_empty())
+        {
+            return Ok(None);
         }
+        read_bound_password(&saved, |user| {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, user)
+                .map_err(|_| AppError::Config("Credential store unavailable".into()))?;
+            match entry.get_password() {
+                Ok(password) => Ok(Some(password)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(_) => Err(AppError::Config("Credential store unavailable".into())),
+            }
+        })
     }
 
-    pub fn get_password(organization: &str) -> Option<String> {
-        Self::entry(organization)?.get_password().ok()
-    }
-
-    /// Deletes the secret; returns `Some(())` if the entry existed.
-    fn delete_password(organization: &str) -> Option<()> {
-        let entry = Self::entry(organization)?;
-        match entry.delete_credential() {
-            Ok(()) => Some(()),
-            Err(keyring::Error::NoEntry) => None,
-            Err(e) => {
-                warn!(organization, error = %e, "не удалось удалить секрет из keyring");
-                None
-            }
+    /// A password entered in an unsaved or rejected draft must not be stored
+    /// against another connection having the same organization name.
+    pub fn set_password_for_connection(
+        dir: &Path,
+        organization: &str,
+        password: Option<String>,
+        org: Option<LdapOrgInput>,
+    ) -> Result<(), AppError> {
+        let _guard = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let organization = crate::services::tokens::collapse_spaces(organization.trim());
+        if organization.is_empty() {
+            return Err(AppError::Validation("Select an LDAP organization".into()));
         }
+        if let Some(password) = password.filter(|value| !value.is_empty()) {
+            if password.trim().is_empty() {
+                return Err(AppError::Validation("LDAP password cannot be blank".into()));
+            }
+            let requested = org.ok_or_else(|| {
+                AppError::Validation("Save the LDAP connection before saving its password".into())
+            })?;
+            let saved = Self::matching_saved_connection(dir, requested)?.ok_or_else(|| {
+                AppError::Validation("Save the LDAP connection before saving its password".into())
+            })?;
+            if saved.organization != organization
+                || saved.use_integrated_auth
+                || saved.bind_dn.as_ref().is_none_or(|dn| dn.trim().is_empty())
+            {
+                return Err(AppError::Validation(
+                    "LDAP connection identity does not match".into(),
+                ));
+            }
+            let secret = Zeroizing::new(password);
+            Self::entry(&saved)?
+                .set_password(&secret)
+                .map_err(|_| AppError::Config("Could not save the LDAP password".into()))?;
+        } else {
+            // Clear for the persisted connection, even if the UI has a rejected
+            // edit. Explicit clear also removes the old name-only key, unread.
+            let mut current = Self::load_from_disk(&Self::config_path(dir))?;
+            if let Some(profile) = super::embedded::profile() {
+                apply_managed(&mut current, profile);
+            }
+            if let Some(saved) = current
+                .ldap_configs
+                .iter()
+                .find(|saved| saved.organization == organization)
+            {
+                Self::delete_entry(Self::entry(saved)?)?;
+            }
+            let legacy = keyring::Entry::new(KEYRING_SERVICE, &format!("ldap:{organization}"))
+                .map_err(|_| AppError::Config("Credential store unavailable".into()))?;
+            Self::delete_entry(legacy)?;
+        }
+        Ok(())
+    }
+}
+
+/// Credentials belong to the exact configuration, not merely its display name.
+/// Ignore the computed has_password bit; changing any authentication or
+/// endpoint setting requires a new explicit secret.
+fn same_connection(left: &LdapOrgConfig, right: &LdapOrgConfig) -> bool {
+    left.organization == right.organization
+        && left.ldap_url == right.ldap_url
+        && left.base_dn == right.base_dn
+        && left.bind_dn == right.bind_dn
+        && left.use_integrated_auth == right.use_integrated_auth
+        && left.use_start_tls == right.use_start_tls
+        && left.allow_invalid_tls == right.allow_invalid_tls
+}
+
+fn find_saved_identity<'a>(
+    configs: &'a [LdapOrgConfig],
+    requested: &LdapOrgConfig,
+) -> Option<&'a LdapOrgConfig> {
+    configs
+        .iter()
+        .find(|saved| same_connection(saved, requested))
+}
+
+/// A new namespace avoids even a crafted legacy organization colliding with
+/// an identity key. Length prefixes distinguish compound strings unambiguously.
+fn credential_user(connection: &LdapOrgConfig) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"phonebook/ldap-credential/v2\0");
+    for value in [
+        &connection.organization,
+        &connection.ldap_url,
+        &connection.base_dn,
+    ] {
+        hash.update((value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    }
+    match &connection.bind_dn {
+        Some(value) => {
+            hash.update([1]);
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        None => hash.update([0]),
+    }
+    hash.update([
+        connection.use_start_tls as u8,
+        connection.allow_invalid_tls as u8,
+        connection.use_integrated_auth as u8,
+    ]);
+    format!("ldap2:{:x}", hash.finalize())
+}
+
+fn read_bound_password(
+    connection: &LdapOrgConfig,
+    mut read: impl FnMut(&str) -> Result<Option<String>, AppError>,
+) -> Result<Option<String>, AppError> {
+    // Never fall back to a legacy name-only key. A configured simple bind
+    // must not silently become anonymous after the security upgrade.
+    match read(&credential_user(connection))? {
+        Some(password) if !password.trim().is_empty() => Ok(Some(password)),
+        _ => Err(AppError::Validation(
+            "Re-enter the LDAP password for this connection".into(),
+        )),
     }
 }
 
@@ -385,6 +597,201 @@ fn normalize_external_intervals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn size_test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "phonebook-config-size-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn oversized_config_write_preserves_previous_file() {
+        let dir = size_test_dir();
+        let path = dir.join(CONFIG_FILE);
+        ConfigStore::write_atomic(&path, &AppConfig::default()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut config = AppConfig::default();
+        config
+            .saved_contact_ids
+            .push("x".repeat(crypto::MAX_PLAINTEXT_BYTES + 1));
+        assert!(matches!(
+            ConfigStore::write_atomic(&path, &config),
+            Err(AppError::Config(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(ConfigStore::load_from_disk(&path).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_legacy_or_encrypted_input_is_preserved() {
+        let dir = size_test_dir();
+        let path = dir.join(CONFIG_FILE);
+        for encrypted in [false, true] {
+            let mut original = vec![b'x'; crypto::MAX_CONTAINER_BYTES + 1];
+            if encrypted {
+                original[..crypto::MAGIC.len()].copy_from_slice(crypto::MAGIC);
+            }
+            fs::write(&path, &original).unwrap();
+            assert!(matches!(
+                ConfigStore::load_from_disk(&path),
+                Err(AppError::Config(_))
+            ));
+            assert!(matches!(
+                ConfigStore::is_plaintext(&path),
+                Err(AppError::Config(_))
+            ));
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn synthetic_connection() -> LdapOrgConfig {
+        LdapOrgConfig {
+            organization: "Synthetic".into(),
+            ldap_url: "ldaps://directory.invalid".into(),
+            base_dn: "DC=synthetic".into(),
+            bind_dn: Some("CN=fixture".into()),
+            use_start_tls: false,
+            allow_invalid_tls: false,
+            use_integrated_auth: false,
+            has_password: true,
+        }
+    }
+
+    #[test]
+    fn existing_secret_cannot_be_retargeted_or_reused_by_new_org() {
+        let saved = synthetic_connection();
+        let bound = credential_user(&saved);
+        assert_eq!(bound.len(), 70);
+        assert!(bound.starts_with("ldap2:"));
+        let legacy = format!("ldap:{}", saved.organization);
+        let mut changed = saved.clone();
+        changed.ldap_url = "ldaps://other.invalid".into();
+        assert_ne!(credential_user(&changed), bound);
+        let store = HashMap::from([
+            (bound.clone(), "bound-fixture".to_string()),
+            (legacy.clone(), "legacy-fixture".to_string()),
+        ]);
+        assert_eq!(
+            read_bound_password(&saved, |key| Ok(store.get(key).cloned()))
+                .unwrap()
+                .as_deref(),
+            Some("bound-fixture")
+        );
+        let mut seen = Vec::new();
+        assert!(read_bound_password(&changed, |key| {
+            seen.push(key.to_owned());
+            Ok(store.get(key).cloned())
+        })
+        .is_err());
+        assert_eq!(seen, vec![credential_user(&changed)]);
+        assert!(!seen.contains(&legacy));
+        assert!(
+            read_bound_password(&saved, |_| Err(AppError::Config("mock failure".into()))).is_err()
+        );
+        changed = saved.clone();
+        changed.has_password = false;
+        assert_eq!(credential_user(&changed), bound);
+    }
+
+    #[test]
+    fn unsaved_connection_cannot_use_or_store_a_password() {
+        let dir = size_test_dir();
+        let saved = synthetic_connection();
+        let mut config = AppConfig::default();
+        config.ldap_configs.push(saved.clone());
+        ConfigStore::write_atomic(&dir.join(CONFIG_FILE), &config).unwrap();
+        let mut changed = saved.clone();
+        changed.ldap_url = "ldaps://other.invalid".into();
+        let request = LdapOrgInput {
+            organization: changed.organization.clone(),
+            ldap_url: changed.ldap_url.clone(),
+            base_dn: changed.base_dn.clone(),
+            bind_dn: changed.bind_dn.clone(),
+            use_start_tls: changed.use_start_tls,
+            allow_invalid_tls: changed.allow_invalid_tls,
+            use_integrated_auth: changed.use_integrated_auth,
+        };
+        // Both must reject before any credential-store access. No real keyring
+        // entries or LDAP connections are needed by these regressions.
+        assert!(ConfigStore::password_for_saved_identity(&dir, &changed).is_err());
+        assert!(ConfigStore::password_for_diagnostic(&dir, request.clone()).is_err());
+        assert!(ConfigStore::set_password_for_connection(
+            &dir,
+            &changed.organization,
+            Some("synthetic-password".into()),
+            Some(request)
+        )
+        .is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn managed_profile_accepts_only_its_exact_connection_identity() {
+        let old = synthetic_connection();
+        let mut managed = old.clone();
+        managed.ldap_url = "ldaps://managed.invalid".into();
+        managed.has_password = false;
+        let mut local = AppConfig::default();
+        local.ldap_configs.push(old.clone());
+        let mut profile = AppConfig::default();
+        profile.ldap_configs.push(managed.clone());
+        apply_managed(
+            &mut local,
+            super::super::embedded::EmbeddedProfile {
+                config: profile,
+                name: None,
+                revision: None,
+            },
+        );
+        assert_eq!(
+            find_saved_identity(&local.ldap_configs, &managed),
+            Some(&managed)
+        );
+        assert!(find_saved_identity(&local.ldap_configs, &old).is_none());
+        let mut changed = managed.clone();
+        changed.allow_invalid_tls = true;
+        assert!(find_saved_identity(&local.ldap_configs, &changed).is_none());
+        assert_ne!(credential_user(&old), credential_user(&managed));
+        assert!(read_bound_password(&managed, |user| {
+            assert_eq!(user, credential_user(&managed));
+            Ok(None)
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn changing_ldap_auth_or_tls_settings_is_not_same_connection() {
+        let saved = synthetic_connection();
+        let mut changed = saved.clone();
+        changed.bind_dn = Some("CN=other".into());
+        assert!(!same_connection(&saved, &changed));
+        assert_ne!(credential_user(&saved), credential_user(&changed));
+        changed = saved.clone();
+        changed.base_dn = "DC=other".into();
+        assert!(!same_connection(&saved, &changed));
+        assert_ne!(credential_user(&saved), credential_user(&changed));
+        changed = saved.clone();
+        changed.use_start_tls = true;
+        assert!(!same_connection(&saved, &changed));
+        assert_ne!(credential_user(&saved), credential_user(&changed));
+        changed = saved.clone();
+        changed.allow_invalid_tls = true;
+        assert!(!same_connection(&saved, &changed));
+        assert_ne!(credential_user(&saved), credential_user(&changed));
+        changed = saved.clone();
+        changed.use_integrated_auth = true;
+        assert!(!same_connection(&saved, &changed));
+        assert_ne!(credential_user(&saved), credential_user(&changed));
+    }
 
     #[test]
     fn normalize_external_paths_trims_and_dedupes() {

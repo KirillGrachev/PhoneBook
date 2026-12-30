@@ -110,11 +110,11 @@ export function ContactDetails({
 
   const handleWrite = () => {
     if (effectiveEmail) {
-      devLog('write', { contactId: contact?.id, email: effectiveEmail });
+      devLog('write', { hasEmail: true });
       setPendingAction({ type: 'mailto', url: `mailto:${effectiveEmail}` });
     } else {
       // There is no email in AD — we offer to enter it manually, the software stays working.
-      devLog('write', { contactId: contact?.id, email: null, prompt: true });
+      devLog('write', { hasEmail: false, prompt: true });
       setPromptField('email');
     }
   };
@@ -128,7 +128,7 @@ export function ContactDetails({
     }
     const field = promptField;
     setPromptField(null);
-    devLog('write', { contactId: contact.id, field, value, manual: true, remember });
+    devLog('write', { hasEmail: field === 'email', manual: true, remember });
     if (field === 'email') {
       setPendingAction({ type: 'mailto', url: `mailto:${value}` });
     }
@@ -157,13 +157,13 @@ export function ContactDetails({
 
   const confirmRunAction = async () => {
     if (pendingAction) {
-      devLog('open-external', { type: pendingAction.type, url: pendingAction.url });
+      devLog('open-external', { isTrueconf: pendingAction.type === 'trueconf' });
       try {
         await systemApi.openExternal(pendingAction.url);
-        devLog('open-external', { url: pendingAction.url, result: 'ok' });
-      } catch (error) {
-        devLog('open-external', { url: pendingAction.url, result: 'error', error });
-        console.error('[contact] failed to open external application', error);
+        devLog('open-external', { isTrueconf: pendingAction.type === 'trueconf', ok: true });
+      } catch {
+        devLog('open-external', { isTrueconf: pendingAction.type === 'trueconf', ok: false });
+        console.error('[contact] failed to open external application');
         // For mailto the browser fallback is safe; other schemes are not.
         if (pendingAction.type === 'mailto') {
           window.location.href = pendingAction.url;
@@ -196,7 +196,7 @@ export function ContactDetails({
                 contact={effectiveContact ?? contact}
                 onWrite={handleWrite}
                 onActionClick={(type, url) => {
-                  devLog('action-request', { type, url });
+                  devLog('action-request', { isTrueconf: type === 'trueconf' });
                   setPendingAction({ type, url });
                 }}
               />

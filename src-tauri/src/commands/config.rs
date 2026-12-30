@@ -125,10 +125,16 @@ pub async fn save_config(
 /// therefore also off the main thread.
 #[tauri::command]
 pub async fn set_ldap_password(
+    state: State<'_, AppState>,
     organization: String,
     password: Option<String>,
+    org: Option<LdapOrgInput>,
 ) -> Result<(), AppError> {
-    run_blocking(move || ConfigStore::set_password(&organization, password)).await
+    let config_dir = state.config_dir.clone();
+    run_blocking(move || {
+        ConfigStore::set_password_for_connection(&config_dir, &organization, password, org)
+    })
+    .await
 }
 
 /// Export organization groups to an exchange file: "Documents/KMARUDA Phonebook/
@@ -268,6 +274,7 @@ fn share_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
 /// if it is not set, the organization's saved secret is used.
 #[tauri::command]
 pub async fn test_ldap_connection(
+    state: State<'_, AppState>,
     org: LdapOrgInput,
     password_override: Option<String>,
     connect_timeout_secs: Option<u32>,
@@ -282,15 +289,22 @@ pub async fn test_ldap_connection(
 
     // keyring on first access may think for seconds — we do not block
     // the async-runtime and the main window thread.
-    let organization = org.organization.clone();
-    let stored_password =
-        run_blocking(move || Ok(ConfigStore::get_password(&organization))).await?;
-    let password = password_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .or(stored_password);
+    let password = match password_override
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        Some(password) => Some(password),
+        None if org.use_integrated_auth
+            || org.bind_dn.as_ref().is_none_or(|dn| dn.trim().is_empty()) =>
+        {
+            None
+        }
+        None => {
+            let config_dir = state.config_dir.clone();
+            let request = org.clone();
+            run_blocking(move || ConfigStore::password_for_diagnostic(&config_dir, request)).await?
+        }
+    };
 
     let credentials = DirectoryCredentials {
         ldap_url: org.ldap_url.as_str(),

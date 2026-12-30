@@ -130,6 +130,8 @@ impl Db {
                  (SELECT org_id FROM users WHERE org_id IS NOT NULL);",
         )?;
         tx.commit()?;
+        // A successful cleanup changes search results even if persistence fails.
+        self.invalidate_search_cache();
         drop(conn);
         self.flush()?;
         Ok(removed)
@@ -288,7 +290,8 @@ fn cluster_duplicates(rows: Vec<RawRow>) -> Vec<DuplicateGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::db::UserRecord;
+    use crate::services::db::{SearchParams, UserRecord};
+    use std::sync::atomic::Ordering;
 
     fn record(guid: &str, display: &str) -> UserRecord {
         UserRecord {
@@ -314,6 +317,54 @@ mod tests {
             tokens: String::new(),
             photo: None,
         }
+    }
+
+    fn cached_duplicate_fixture() -> (Db, SearchParams) {
+        let db = Db::open_in_memory().expect("db");
+        let mut a = record("synthetic-a", "Example Person");
+        let mut b = record("synthetic-b", "Example Person");
+        a.email = Some("example@example.test".into());
+        b.email = a.email.clone();
+        db.replace_org_users("synthetic-org", &[a, b])
+            .expect("seed");
+        let params = SearchParams {
+            ids: Some(vec!["synthetic-a".into(), "synthetic-b".into()]),
+            ..Default::default()
+        };
+        assert_eq!(db.search(params.clone()).expect("warm search").total, 2);
+        (db, params)
+    }
+
+    #[test]
+    fn successful_dedup_refreshes_warmed_search_cache() {
+        let (db, params) = cached_duplicate_fixture();
+        let generation = db.search_generation.load(Ordering::SeqCst);
+        assert_eq!(db.deduplicate().expect("dedup"), 1);
+        assert!(db.search_generation.load(Ordering::SeqCst) > generation);
+        let page = db.search(params).expect("refetch after dedup");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].object_guid, "synthetic-a");
+    }
+
+    #[test]
+    fn failed_dedup_rolls_back_without_invalidating_valid_cache() {
+        let (db, params) = cached_duplicate_fixture();
+        db.lock()
+            .execute_batch(
+                "CREATE TRIGGER reject_test_delete BEFORE DELETE ON users
+                 BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+            )
+            .expect("test trigger");
+        let generation = db.search_generation.load(Ordering::SeqCst);
+        assert!(db.deduplicate().is_err());
+        assert_eq!(db.search_generation.load(Ordering::SeqCst), generation);
+        assert_eq!(db.count().expect("original data"), 2);
+        assert_eq!(
+            db.search(params)
+                .expect("cached search remains valid")
+                .total,
+            2
+        );
     }
 
     #[test]

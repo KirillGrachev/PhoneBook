@@ -29,7 +29,8 @@ const KEY_BYTES: usize = 32;
 const GCM_TAG_LEN: usize = 16;
 /// `config.json` is small, so refuse oversized containers before any allocation
 /// or decryption work: a crafted or corrupted file must not drive the cipher.
-const MAX_CONTAINER_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_CONTAINER_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_PLAINTEXT_BYTES: usize = MAX_CONTAINER_BYTES - HEADER_BYTES - GCM_TAG_LEN;
 
 /// Domain separation context for deriving the config key from the database key.
 const CONFIG_KEY_CONTEXT: &[u8] = b"kmaruda-phonebook/config-key/v1";
@@ -82,6 +83,11 @@ pub fn config_key(path: &Path) -> Result<[u8; KEY_BYTES], AppError> {
 }
 
 pub fn encrypt(plain: &[u8], key: &[u8; KEY_BYTES]) -> Result<Vec<u8>, AppError> {
+    if plain.len() > MAX_PLAINTEXT_BYTES {
+        return Err(AppError::Config(
+            "config exceeds the maximum encrypted container size".into(),
+        ));
+    }
     let mut nonce = [0u8; NONCE_BYTES];
     getrandom(&mut nonce).map_err(|_| {
         tracing::error!("config encryption: failed to generate nonce");
@@ -168,6 +174,15 @@ mod tests {
         let error = decrypt(&oversized, &key).expect_err("oversized container");
         assert!(matches!(error, AppError::Config(_)));
         assert!(error.to_string().contains("size"));
+    }
+
+    #[test]
+    fn rejects_plaintext_above_the_size_cap() {
+        let plain = vec![b'x'; MAX_PLAINTEXT_BYTES + 1];
+        assert!(matches!(
+            encrypt(&plain, &[0x33; KEY_BYTES]),
+            Err(AppError::Config(_))
+        ));
     }
 
     #[test]

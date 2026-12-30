@@ -14,7 +14,13 @@ const MAX_CONT_LINE = 73;
 
 /** Escaping of vCard special characters (semicolon, comma, line break). */
 export function escapeVcard(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r\n|\r|\n/g, '\\n')
+    .replace(/\t/g, ' ')
+    .replace(/\p{Cc}/gu, '');
 }
 
 /** Phone normalization: digits and a leading `+` for TEL fields. */
@@ -89,8 +95,10 @@ export interface VcardOptions {
 export function generateVcard(contact: Contact, options: VcardOptions = {}): string {
   const lines: string[] = ['BEGIN:VCARD', 'VERSION:3.0'];
 
-  if (contact.id && !contact.id.startsWith('dn:')) {
-    lines.push(`UID:${contact.id}`);
+  const uid = contact.id?.trim();
+  // DN-based fallback ids expose directory structure; malformed ids must not create content lines.
+  if (uid && !uid.startsWith('dn:') && !/\p{Cc}/u.test(uid)) {
+    lines.push(`UID:${escapeVcard(uid)}`);
   }
 
   const fullName = contact.fullName.trim();

@@ -12,6 +12,7 @@ interface SettingsAdBindFieldsProps {
   onChange: (patch: Partial<LdapOrgConfigDto>) => void;
   onPasswordChange: (value: string) => void;
   onSave: () => void;
+  onClear: () => void;
 }
 
 /** Bind DN and password of the service account. */
@@ -22,6 +23,7 @@ export function SettingsAdBindFields({
   onChange,
   onPasswordChange,
   onSave,
+  onClear,
 }: SettingsAdBindFieldsProps) {
   const { t } = useTranslation();
 
@@ -43,6 +45,7 @@ export function SettingsAdBindFields({
         disabled={disabled}
         onPasswordChange={onPasswordChange}
         onSave={onSave}
+        onClear={onClear}
       />
     </>
   );

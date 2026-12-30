@@ -191,6 +191,12 @@ fn validate_transport_security(credentials: &DirectoryCredentials<'_>) -> Result
     let has_password = credentials
         .password
         .is_some_and(|password| !password.trim().is_empty());
+    let has_account = credentials.bind_dn.is_some_and(|dn| !dn.trim().is_empty());
+    if !credentials.use_integrated_auth && has_account != has_password {
+        return Err(AppError::Validation(
+            "LDAP simple bind requires both account and password".into(),
+        ));
+    }
     let all_secure = url_candidates(credentials.ldap_url)
         .iter()
         .all(|url| url.starts_with("ldaps://") || credentials.use_start_tls);
@@ -223,11 +229,7 @@ pub(super) async fn bind(
                 .await
                 .map_err(|e| classify_error(url, &e))?;
             if result.rc != 0 {
-                return Err(AppError::LdapAuth(format!(
-                    "домен отклонил интегрированную аутентификацию текущего пользователя Windows: код {} ({})",
-                    result.rc,
-                    result.text.trim()
-                )));
+                return Err(AppError::LdapAuth(auth_error_text(result.rc, &result.text)));
             }
             return Ok(started.elapsed().as_millis() as u64);
         }
@@ -354,11 +356,30 @@ mod tests {
     }
 
     #[test]
+    fn explicit_simple_bind_does_not_fall_back_to_anonymous() {
+        let missing = credentials("ldaps://directory.invalid", None, false);
+        assert!(matches!(
+            validate_transport_security(&missing),
+            Err(AppError::Validation(_))
+        ));
+        let blank = credentials("ldaps://directory.invalid", Some("   "), false);
+        assert!(matches!(
+            validate_transport_security(&blank),
+            Err(AppError::Validation(_))
+        ));
+        let mut missing_account = credentials("ldaps://directory.invalid", Some("fixture"), false);
+        missing_account.bind_dn = None;
+        assert!(matches!(
+            validate_transport_security(&missing_account),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
     fn allows_anonymous_or_integrated_auth_without_tls() {
-        assert!(
-            validate_transport_security(&credentials("ldap://dc1.example.ru", None, false,))
-                .is_ok()
-        );
+        let mut anonymous = credentials("ldap://dc1.example.ru", None, false);
+        anonymous.bind_dn = None;
+        assert!(validate_transport_security(&anonymous).is_ok());
         let mut integrated = credentials("ldap://dc1.example.ru", Some("ignored"), false);
         integrated.use_integrated_auth = true;
         assert!(validate_transport_security(&integrated).is_ok());

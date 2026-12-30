@@ -14,7 +14,11 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows::core::{w, BOOL, HSTRING};
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
+use windows::Win32::Foundation::ERROR_NOT_FOUND;
+use windows::Win32::Security::Credentials::{
+    CredDeleteW, CredEnumerateW, CredFree, CREDENTIALW, CRED_TYPE, CRED_TYPE_GENERIC,
+};
 use windows::Win32::UI::Controls::{
     TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON,
     TDF_ALLOW_DIALOG_CANCELLATION, TDF_SIZE_TO_CONTENT, TD_INFORMATION_ICON,
@@ -27,7 +31,10 @@ use winreg::RegKey;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PRODUCT_NAME: &str = "KMAruda PhoneBook";
 const CREDENTIAL_TARGET_SUFFIX: &str = ".kmaruda-phonebook";
-const MAX_CREDENTIAL_TARGET_LEN: usize = 256;
+const DB_CREDENTIAL_TARGETS: [&str; 2] = [
+    "db-key.kmaruda-phonebook",
+    "db-key-backup.kmaruda-phonebook",
+];
 
 /// True when the executable was started by the MSI `UninstallString`.
 pub fn is_requested() -> bool {
@@ -207,7 +214,7 @@ fn delete_app_data() -> Result<(), String> {
         remove_dir_with_retries(&path, &mut errors);
     }
 
-    delete_credentials();
+    delete_credentials(&mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -263,60 +270,104 @@ fn remove_dir_with_retries(path: &Path, errors: &mut Vec<String>) {
     }
 }
 
-/// Credential targets are passed to `cmdkey /delete:{target}` as a single
-/// argument (no shell involved), but cmdkey still parses the argument string
-/// itself. Restricting names to a conservative charset and rejecting
-/// option-like prefixes prevents a crafted credential entry from being
-/// interpreted as extra options or arguments.
-fn is_valid_credential_target(target: &str) -> bool {
-    !target.is_empty()
-        && target.len() <= MAX_CREDENTIAL_TARGET_LEN
-        && target.ends_with(CREDENTIAL_TARGET_SUFFIX)
-        && !target.starts_with('-')
-        && target
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+/// Select only our generic LDAP credentials: exact service suffix, expected
+/// username, and a known legacy or versioned namespace. Names are metadata;
+/// the credential blob is never accessed.
+fn is_owned_ldap_target(target: &str, user: &str, kind: CRED_TYPE) -> bool {
+    if kind != CRED_TYPE_GENERIC || target.len() > 32767 || target.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(name) = target.strip_suffix(CREDENTIAL_TARGET_SUFFIX) else {
+        return false;
+    };
+    if user != name {
+        return false;
+    }
+    if let Some(identity) = name.strip_prefix("ldap2:") {
+        return identity.len() == 64
+            && identity
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'));
+    }
+    name.strip_prefix("ldap:")
+        .is_some_and(|organization| !organization.trim().is_empty())
 }
 
-/// Extract credential targets from `cmdkey /list` output.
-///
-/// Each line that contains the internal prefix `target=` is parsed by locating
-/// that prefix and taking everything after it as the target name. Only names
-/// passing `is_valid_credential_target` are kept, so crafted entries cannot
-/// inject option-like or whitespace-containing strings into `cmdkey /delete`.
-fn parse_cmdkey_targets(output: &str) -> BTreeSet<String> {
-    let mut targets = BTreeSet::new();
-    for line in output.lines() {
-        if let Some(pos) = line.find("target=") {
-            let target = &line[pos + 7..];
-            if is_valid_credential_target(target) {
-                targets.insert(target.to_string());
-            }
+struct CredentialList(*mut *mut CREDENTIALW);
+
+impl Drop for CredentialList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this pointer was allocated by CredEnumerateW.
+            unsafe { CredFree(self.0.cast()) };
         }
     }
-    targets
 }
 
-fn delete_credentials() {
-    let mut targets: BTreeSet<String> = BTreeSet::new();
-    targets.insert("db-key.kmaruda-phonebook".into());
-    targets.insert("db-key-backup.kmaruda-phonebook".into());
-
-    if let Ok(output) = Command::new("cmdkey")
-        .arg("/list")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        for target in parse_cmdkey_targets(&String::from_utf8_lossy(&output.stdout)) {
+fn owned_ldap_targets(filter: PCWSTR) -> Result<BTreeSet<String>, ()> {
+    let mut count = 0;
+    let mut list = CredentialList(std::ptr::null_mut());
+    // SAFETY: count and pointer are valid output locations. The API owns the
+    // returned array until CredFree; CredentialList releases it on every path.
+    match unsafe { CredEnumerateW(filter, None, &mut count, &mut list.0) } {
+        Ok(()) => {}
+        Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(BTreeSet::new()),
+        Err(_) => return Err(()),
+    }
+    let mut targets = BTreeSet::new();
+    if count == 0 {
+        return Ok(targets);
+    }
+    if list.0.is_null() {
+        return Err(());
+    }
+    // SAFETY: a successful enumeration gives count pointers, all valid while
+    // list is alive. We copy only target and username metadata; never blobs.
+    let items = unsafe { std::slice::from_raw_parts(list.0, count as usize) };
+    for &item in items {
+        let Some(credential) = (unsafe { item.as_ref() }) else {
+            continue;
+        };
+        if credential.Type != CRED_TYPE_GENERIC
+            || credential.TargetName.is_null()
+            || credential.UserName.is_null()
+        {
+            continue;
+        }
+        let (Ok(target), Ok(user)) = (unsafe { credential.TargetName.to_string() }, unsafe {
+            credential.UserName.to_string()
+        }) else {
+            continue;
+        };
+        if is_owned_ldap_target(&target, &user, credential.Type) {
             targets.insert(target);
         }
     }
+    Ok(targets)
+}
 
+fn delete_credentials(errors: &mut Vec<String>) {
+    let mut targets: BTreeSet<String> = DB_CREDENTIAL_TARGETS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    // The Windows filter accepts a trailing wildcard; exact ownership is
+    // checked again before adding any returned target to the deletion set.
+    for filter in [w!("ldap:*"), w!("ldap2:*")] {
+        match owned_ldap_targets(filter) {
+            Ok(found) => targets.extend(found),
+            Err(()) => errors.push("Could not enumerate PhoneBook credentials".into()),
+        }
+    }
     for target in targets {
-        let _ = Command::new("cmdkey")
-            .arg(format!("/delete:{target}"))
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        let target = HSTRING::from(target);
+        // SAFETY: a NUL-terminated string and exact Generic credential type;
+        // no external command string or shell parsing is involved.
+        if let Err(error) = unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) } {
+            if error.code() != ERROR_NOT_FOUND.to_hresult() {
+                errors.push("Could not remove a PhoneBook credential".into());
+            }
+        }
     }
 }
 
@@ -525,103 +576,76 @@ mod tests {
     }
 
     #[test]
-    fn parse_cmdkey_targets_normal_target() {
-        let output = "Target: LegacyGeneric: target=db-key.kmaruda-phonebook\n\
-                      Type: Generic\n";
-        let targets = parse_cmdkey_targets(output);
-        assert_eq!(targets.len(), 1);
-        assert!(targets.contains("db-key.kmaruda-phonebook"));
-    }
-
-    #[test]
-    fn parse_cmdkey_targets_rejects_whitespace() {
-        let output = "Target: LegacyGeneric: target=my credential.kmaruda-phonebook\n";
-        let targets = parse_cmdkey_targets(output);
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn parse_cmdkey_targets_rejects_equals_and_shell_chars() {
-        let output = "Target: LegacyGeneric: target=foo=bar.kmaruda-phonebook\n\
-                      Target: LegacyGeneric: target=a|b.kmaruda-phonebook\n\
-                      Target: LegacyGeneric: target=a&b.kmaruda-phonebook\n";
-        let targets = parse_cmdkey_targets(output);
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn parse_cmdkey_targets_rejects_option_like_names() {
-        let output = "Target: LegacyGeneric: target=-x.kmaruda-phonebook\n\
-                      Target: LegacyGeneric: target=/x.kmaruda-phonebook\n";
-        let targets = parse_cmdkey_targets(output);
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn parse_cmdkey_targets_accepts_safe_names() {
-        let output = "Target: LegacyGeneric: target=db-key-backup_2.kmaruda-phonebook\n";
-        let targets = parse_cmdkey_targets(output);
-        assert_eq!(targets.len(), 1);
-        assert!(targets.contains("db-key-backup_2.kmaruda-phonebook"));
-    }
-
-    #[test]
-    fn parse_cmdkey_targets_non_matching_target() {
-        let output = "Target: LegacyGeneric: target=unrelated-credential\n\
-                      Target: WindowsCredential: target=other-app-key.otherapp\n";
-        let targets = parse_cmdkey_targets(output);
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn valid_credential_target_names() {
-        assert!(is_valid_credential_target("db-key.kmaruda-phonebook"));
-        assert!(is_valid_credential_target(
-            "db-key-backup.kmaruda-phonebook"
+    fn selects_only_legacy_and_versioned_owned_generic_credentials() {
+        let legacy = "ldap:Fixture Organization";
+        assert!(is_owned_ldap_target(
+            &format!("{legacy}.kmaruda-phonebook"),
+            legacy,
+            CRED_TYPE_GENERIC
         ));
-        assert!(is_valid_credential_target("a_b.c-d.kmaruda-phonebook"));
-    }
-
-    #[test]
-    fn invalid_credential_target_wrong_suffix() {
-        assert!(!is_valid_credential_target("db-key.other-app"));
-    }
-
-    #[test]
-    fn invalid_credential_target_empty() {
-        assert!(!is_valid_credential_target(""));
-    }
-
-    #[test]
-    fn invalid_credential_target_whitespace_and_control() {
-        assert!(!is_valid_credential_target(
-            "my credential.kmaruda-phonebook"
+        let identity = format!("ldap2:{}", "a5".repeat(32));
+        assert!(is_owned_ldap_target(
+            &format!("{identity}.kmaruda-phonebook"),
+            &identity,
+            CRED_TYPE_GENERIC
         ));
-        assert!(!is_valid_credential_target("bad\nname.kmaruda-phonebook"));
-        assert!(!is_valid_credential_target("bad\0name.kmaruda-phonebook"));
-        assert!(!is_valid_credential_target("bad\tname.kmaruda-phonebook"));
     }
 
     #[test]
-    fn invalid_credential_target_shell_chars() {
-        assert!(!is_valid_credential_target("a&b.kmaruda-phonebook"));
-        assert!(!is_valid_credential_target("a|b.kmaruda-phonebook"));
-        assert!(!is_valid_credential_target("a>b.kmaruda-phonebook"));
-        assert!(!is_valid_credential_target("a`b.kmaruda-phonebook"));
-        assert!(!is_valid_credential_target("a$b.kmaruda-phonebook"));
-    }
-
-    #[test]
-    fn invalid_credential_target_option_like() {
-        assert!(!is_valid_credential_target("-x.kmaruda-phonebook"));
-    }
-
-    #[test]
-    fn invalid_credential_target_too_long() {
-        let name = "a".repeat(300);
-        assert!(!is_valid_credential_target(&format!(
-            "{name}.kmaruda-phonebook"
-        )));
+    fn rejects_other_services_types_names_and_mismatched_metadata() {
+        let identity = format!("ldap2:{}", "a5".repeat(32));
+        for (target, user, kind) in [
+            (
+                "ldap:Fixture.other-app".to_owned(),
+                "ldap:Fixture".to_owned(),
+                CRED_TYPE_GENERIC,
+            ),
+            (
+                "another.kmaruda-phonebook".to_owned(),
+                "another".to_owned(),
+                CRED_TYPE_GENERIC,
+            ),
+            (
+                "ldap:Fixture.kmaruda-phonebook".to_owned(),
+                "unrelated".to_owned(),
+                CRED_TYPE_GENERIC,
+            ),
+            (
+                "ldap:Fixture.kmaruda-phonebook".to_owned(),
+                "ldap:Fixture".to_owned(),
+                CRED_TYPE(2),
+            ),
+            (
+                "ldap:.kmaruda-phonebook".to_owned(),
+                "ldap:".to_owned(),
+                CRED_TYPE_GENERIC,
+            ),
+            (
+                "ldap:bad\nname.kmaruda-phonebook".to_owned(),
+                "ldap:bad\nname".to_owned(),
+                CRED_TYPE_GENERIC,
+            ),
+            (format!("{identity}.other-app"), identity, CRED_TYPE_GENERIC),
+            (
+                "ldap2:xyz.kmaruda-phonebook".to_owned(),
+                "ldap2:xyz".to_owned(),
+                CRED_TYPE_GENERIC,
+            ),
+            (
+                "db-key-backup_2.kmaruda-phonebook".to_owned(),
+                "db-key-backup_2".to_owned(),
+                CRED_TYPE_GENERIC,
+            ),
+        ] {
+            assert!(!is_owned_ldap_target(&target, &user, kind));
+        }
+        assert_eq!(
+            DB_CREDENTIAL_TARGETS,
+            [
+                "db-key.kmaruda-phonebook",
+                "db-key-backup.kmaruda-phonebook"
+            ]
+        );
     }
 
     #[test]

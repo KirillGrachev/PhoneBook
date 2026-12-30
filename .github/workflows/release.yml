@@ -2,7 +2,7 @@ name: Release
 
 # Builds the release when a v* tag is pushed (the tag must match the version
 # in package.json / tauri.conf.json / Cargo.toml, checked by the version job)
-# or manually through "Run workflow" from the protected main branch or a tag.
+# or manually from main when the matching version tag already exists.
 on:
   push:
     tags:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 
 permissions:
@@ -21,8 +21,16 @@ jobs:
     name: Verify the tag matches the package version
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.release-gate.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Restrict manual dispatch to main or tags
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -35,14 +43,35 @@ jobs:
           node-version: 22
       - name: Version consistency
         run: node scripts/check-version.mjs
-      - name: Tag matches the version
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Verify release tag, main ancestry and checks
+        id: release-gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match package version v${version}"
+          tag="v${version}"
+          commit=$(git rev-parse HEAD)
+          if [[ "${GITHUB_REF}" == refs/tags/* && "${GITHUB_REF_NAME}" != "$tag" ]]; then
+            echo "::error::Release tag must match the package version"
             exit 1
           fi
+          if ! tagged_commit=$(git rev-parse --verify "refs/tags/${tag}^{commit}") || [ "$tagged_commit" != "$commit" ]; then
+            echo "::error::An existing matching version tag must point to this commit"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error::Release commit must be on main"
+            exit 1
+          fi
+          for workflow in ci.yml osv-scanner.yml; do
+            runs=$(gh run list --workflow "$workflow" --branch main --event push --commit "$commit" --limit 10 --json headSha,status,conclusion)
+            if ! jq -e --arg sha "$commit" '.[0] | .headSha == $sha and .status == "completed" and .conclusion == "success"' <<< "$runs" > /dev/null; then
+              echo "::error::${workflow} has no current successful main run for this exact release commit"
+              exit 1
+            fi
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   windows:
     name: Windows installers (MSI / NSIS)
@@ -55,6 +84,18 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Refuse to overwrite any existing release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $existing = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+          if (@($existing) -contains $env:RELEASE_TAG) {
+            throw "Release already exists. Review the existing draft or choose a new version."
+          }
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -98,8 +139,10 @@ jobs:
       - name: Package portable, symbols and checksums
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $release = "v$version"
+          if ($release -ne $env:RELEASE_TAG) { throw "Release version changed after verification" }
           $bundle = "src-tauri/target/release/bundle"
           $portable = "KMAruda.PhoneBook_${version}_windows-x64_portable.zip"
           $symbols = "KMAruda.PhoneBook_${version}_windows-x64_symbols.zip"
@@ -147,16 +190,17 @@ jobs:
             throw "checksum file is incomplete: $checksums"
           }
 
-          gh release upload $release $portable $checksums --clobber
+          gh release upload $release $portable $checksums
           if ($symbols) {
-            gh release upload $release $symbols --clobber
+            gh release upload $release $symbols
           }
           if (Test-Path "artifacts/sbom/npm.cdx.json") {
-            gh release upload $release "artifacts/sbom/npm.cdx.json" --clobber
+            gh release upload $release "artifacts/sbom/npm.cdx.json"
           }
           gh release edit $release --draft=false
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
 
   sbom:
     name: Software bill of materials
