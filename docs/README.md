@@ -63,45 +63,97 @@ A browser demo mode with mock data is available for UI work.
 
 ## Getting started
 
-Requirements: Windows 10/11 x64, Node.js 22+ (the CI version), Rust stable
-(MSRV 1.89), MSVC Build Tools and the Windows SDK, and the
+Requirements: Windows 10/11 x64, Node.js 22.13+ in the 22 LTS series or Node 24
+LTS, Rust stable (locked dependencies require at least 1.94), MSVC C++ Build
+Tools, Windows SDK, WebView2 and the
 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+The minimum versions are derived from the lockfiles; CI uses Node 22 and Rust
+stable, not a minimum-version test matrix. PowerShell commands use `npm.cmd`
+to avoid an execution-policy block on `npm.ps1`.
 
 ```powershell
-npm install
-npm run tauri dev
+npm.cmd ci
+npm.cmd run tauri dev
 ```
 
 Browser demo mode:
 
 ```powershell
-npm run dev
+npm.cmd run dev
 ```
 
 ## Checks
 
+From the project root, run `npm.cmd ci` first. The frontend build generates
+`dist/`, which Tauri needs even for a clean direct Cargo test or Clippy run.
+
 ```powershell
-npm run format:check
-npm run typecheck
-npm run lint
-npm test
-npm run test:e2e
-npm run check:locales
-npm run check:version
-npm run check:tauri
-npm run check:contracts
-npm run check:contracts:generated
-npm run check:bundle
+npm.cmd run format:check
+npm.cmd run typecheck
+npm.cmd run lint
+npm.cmd test
+npm.cmd run test:e2e
+npm.cmd run check:locales
+npm.cmd run check:version
+npm.cmd run check:tauri
+npm.cmd run check:contracts
+npm.cmd run check:contracts:generated
+npm.cmd run build
+npm.cmd run check:bundle
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 $env:KMPB_EMBED_CONFIG = "$PWD/src-tauri/tests/fixtures/embedded-config.json"
 cargo test --manifest-path src-tauri/Cargo.toml --features embedded-config --locked
 ```
 
-The Playwright suite needs its Chromium binary: `npx playwright install chromium`.
-`npm run vendor:verify` checks the generated offline store after
-`npm run vendor:fetch`; the binary store itself is not committed.
+The Playwright suite needs its Chromium binary: `npx.cmd playwright install chromium`.
+`npm.cmd run vendor:verify` checks the generated offline store after
+`npm.cmd run vendor:fetch`; the binary store itself is not committed.
+
+For a local installer-only smoke test (not a release publication), install the
+Tauri bundling prerequisites first, then run:
+
+```powershell
+npm.cmd run tauri build -- --bundles msi,nsis -- --locked
+```
+
+This produces the default `src-tauri/target/release/bundle/msi` and `nsis`
+artifacts. A custom Cargo target directory changes these paths. The first bundle
+may require network access to obtain WiX, NSIS or the embedded WebView2
+bootstrapper. A successful Cargo check is not a successful installer build;
+verify both artifacts separately without installing on a production machine.
+
+If WiX `light.exe` fails with `LGHT0001` / `0x8007007B` in its cabinet
+builder, use a short, ASCII-only temporary path. A local Windows x64 build
+of 0.2.38 reproduced this error with a redirected temporary directory;
+the same MSI build succeeded with only `TEMP` and `TMP` changed for the
+build process. From an ASCII-only project path:
+
+```powershell
+$oldTemp = $env:TEMP
+$oldTmp = $env:TMP
+$buildTemp = Join-Path $PWD 'wix-temp'
+New-Item -ItemType Directory -Force -Path $buildTemp | Out-Null
+try {
+    $env:TEMP = $buildTemp
+    $env:TMP = $buildTemp
+    npm.cmd run tauri build -- --bundles msi,nsis -- --locked
+} finally {
+    $env:TEMP = $oldTemp
+    $env:TMP = $oldTmp
+}
+```
+
+This changes only the current process environment, not Windows settings.
+The tested MSI retry used the existing release executable and Tauri's
+`bundle --ci --bundles msi` command. Preserve the pristine EXE before
+bundling separately: Tauri patches a bundle marker into the executable,
+so reusing an EXE from a failed or different bundle can produce a marker
+warning. Rebuild or restore the pristine release EXE before a separate retry.
+The MSI embed-bootstrapper mode makes a fresh Microsoft WebView2 download
+in its WiX output directory; a cached NSIS bootstrapper alone does not
+make the MSI step fully offline.
 
 Search load benchmark (not part of the regular `cargo test`):
 

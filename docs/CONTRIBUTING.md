@@ -15,22 +15,22 @@ setup, the architecture boundary and the conventions used in the repository.
 Requirements:
 
 - Windows 10/11 x64 (Active Directory features are Windows-first);
-- Node.js 22+ and npm (the CI version);
-- Rust stable with the MSVC toolchain;
-- Microsoft C++ Build Tools and the Windows SDK;
+- Node.js 22.13+ in the 22 LTS series (CI), or Node 24 LTS, and npm;
+- Rust stable with the MSVC toolchain (locked dependencies require at least 1.94);
+- Microsoft C++ Build Tools, Windows SDK and WebView2;
 - Tauri prerequisites: https://v2.tauri.app/start/prerequisites/
 
 ```powershell
 git clone https://github.com/KirillGrachev/PhoneBook.git
 cd PhoneBook
-npm install
-npm run tauri dev
+npm.cmd ci
+npm.cmd run tauri dev
 ```
 
 The browser-only preview is useful for UI work:
 
 ```powershell
-npm run dev
+npm.cmd run dev
 ```
 
 Outside Tauri the app switches to demo mode (`MockContactsService` with the
@@ -66,28 +66,29 @@ LDAP bind passwords never leave the keyring: the frontend only sees the
 
 ## Checks
 
-Run these before opening a pull request:
+Run these before opening a pull request from the project root after `npm.cmd ci`. Build `dist/` before running Cargo on a clean checkout.
 
 ```powershell
-npm run format:check
-npm run typecheck
-npm run lint
-npm test
-npm run test:e2e
-npm run check:locales
-npm run check:version
-npm run check:tauri
-npm run check:contracts
-npm run check:contracts:generated
-npm run check:bundle
+npm.cmd run format:check
+npm.cmd run typecheck
+npm.cmd run lint
+npm.cmd test
+npm.cmd run test:e2e
+npm.cmd run check:locales
+npm.cmd run check:version
+npm.cmd run check:tauri
+npm.cmd run check:contracts
+npm.cmd run check:contracts:generated
+npm.cmd run build
+npm.cmd run check:bundle
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --locked
 $env:KMPB_EMBED_CONFIG = "$PWD/src-tauri/tests/fixtures/embedded-config.json"
-cargo test --manifest-path src-tauri/Cargo.toml --features embedded-config
+cargo test --manifest-path src-tauri/Cargo.toml --features embedded-config --locked
 ```
 
-Install the Playwright browser once with `npx playwright install chromium`.
+Install the Playwright browser once with `npx.cmd playwright install chromium`.
 CI runs the same set on Ubuntu and Windows plus the embedded-profile Rust tests,
 `cargo audit`, CodeQL, dependency review and the OSV scanner; see
 [.github/workflows](../.github/workflows).
