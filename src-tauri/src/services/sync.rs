@@ -318,7 +318,7 @@ impl SyncManager {
                 .find(|meta| meta.organization == meta_name),
             Err(e) => {
                 let error = AppError::Internal(format!("sync_meta: {e}"));
-                report_failure(app, db, &name, &error).await;
+                report_failure(app, state, org, &error).await;
                 self.set_org_running(&name, false);
                 return;
             }
@@ -350,13 +350,13 @@ impl SyncManager {
             {
                 Ok(Ok(password)) => password,
                 Ok(Err(error)) => {
-                    report_failure(app, db, &name, &error).await;
+                    report_failure(app, state, org, &error).await;
                     self.set_org_running(&name, false);
                     return;
                 }
                 Err(error) => {
                     let error = AppError::Internal(format!("keyring: {error}"));
-                    report_failure(app, db, &name, &error).await;
+                    report_failure(app, state, org, &error).await;
                     self.set_org_running(&name, false);
                     return;
                 }
@@ -415,34 +415,44 @@ impl SyncManager {
                 let user_records = records::build_records(raw_users);
                 let db_write = db.clone();
                 let write_name = name.clone();
+                let config_dir = state.config_dir.clone();
+                let saved_connection = org.clone();
+                let finish_app = app.clone();
                 let write_result = tokio::task::spawn_blocking(move || {
-                    if needs_full {
-                        db_write.replace_org_users_deferred(&write_name, &user_records)
-                    } else {
-                        db_write.merge_org_users_deferred(&write_name, &user_records)
-                    }
+                    ConfigStore::with_current_sync_connection(
+                        &config_dir,
+                        &saved_connection,
+                        || {
+                            let count = if needs_full {
+                                db_write.replace_org_users_deferred(&write_name, &user_records)
+                            } else {
+                                db_write.merge_org_users_deferred(&write_name, &user_records)
+                            }?;
+                            info!(organization = %write_name, count, "синхронизация организации завершена");
+                            emit(
+                                &finish_app,
+                                SyncEvent::Finished {
+                                    organization: write_name.clone(),
+                                    count,
+                                    duration_ms: started.elapsed().as_millis() as u64,
+                                },
+                            );
+                            Ok(count)
+                        },
+                    )
                 })
                 .await;
                 match write_result {
-                    Ok(Ok(count)) => {
-                        info!(organization = %name, count, "синхронизация организации завершена");
-                        emit(
-                            app,
-                            SyncEvent::Finished {
-                                organization: name.clone(),
-                                count,
-                                duration_ms: started.elapsed().as_millis() as u64,
-                            },
-                        );
-                    }
-                    Ok(Err(e)) => report_failure(app, db, &name, &e).await,
+                    Ok(Ok(Some(_))) => {}
+                    Ok(Ok(None)) => info!("Discarded sync result for changed configuration"),
+                    Ok(Err(e)) => report_failure(app, state, org, &e).await,
                     Err(e) => {
                         let error = AppError::Internal(format!("db write: {e}"));
-                        report_failure(app, db, &name, &error).await;
+                        report_failure(app, state, org, &error).await;
                     }
                 }
             }
-            Err(e) => report_failure(app, db, &name, &e).await,
+            Err(e) => report_failure(app, state, org, &e).await,
         }
 
         self.set_org_running(&name, false);
@@ -581,28 +591,42 @@ fn emit(app: &AppHandle, event: SyncEvent) {
     }
 }
 
-async fn report_failure(app: &AppHandle, db: &Db, organization: &str, error: &AppError) {
-    warn!(organization, error = %error, "синхронизация организации завершилась ошибкой");
-    let db_err = db.clone();
-    let org_err = organization.to_string();
+async fn report_failure(app: &AppHandle, state: &AppState, org: &LdapOrgConfig, error: &AppError) {
+    let finish_app = app.clone();
+    let config_dir = state.config_dir.clone();
+    let saved_connection = org.clone();
+    let db_err = state.db.clone();
     let msg_err = error.to_string();
-    match tokio::task::spawn_blocking(move || db_err.set_sync_error(&org_err, &msg_err)).await {
-        Err(join_err) => {
-            warn!(error = %join_err, "не удалось записать ошибку синхронизации в sync_meta");
+    let code = error.code().to_string();
+    let write_result = tokio::task::spawn_blocking(move || {
+        ConfigStore::with_current_sync_connection(&config_dir, &saved_connection, || {
+            warn!(organization = %saved_connection.organization, error = %msg_err, "LDAP sync failed");
+            let result = db_err.set_sync_error_deferred(&saved_connection.organization, &msg_err);
+            emit(
+                &finish_app,
+                SyncEvent::Error {
+                    organization: saved_connection.organization.clone(),
+                    code,
+                    message: msg_err,
+                },
+            );
+            result
+        })
+    })
+    .await;
+    match write_result {
+        Ok(Ok(None)) => info!("Discarded sync error for changed configuration"),
+        Ok(Ok(Some(()))) => {
+            let db = state.db.clone();
+            match tokio::task::spawn_blocking(move || db.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(%error, "Could not flush sync error"),
+                Err(error) => warn!(%error, "Sync error flush task failed"),
+            }
         }
-        Ok(Err(app_err)) => {
-            warn!(error = %app_err, "не удалось записать ошибку синхронизации в sync_meta");
-        }
-        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(%error, "Could not commit sync error"),
+        Err(error) => warn!(%error, "Sync error task failed"),
     }
-    emit(
-        app,
-        SyncEvent::Error {
-            organization: organization.to_string(),
-            code: error.code().to_string(),
-            message: error.to_string(),
-        },
-    );
 }
 
 #[cfg(test)]

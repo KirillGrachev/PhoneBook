@@ -94,6 +94,20 @@ fn check_limits(user_count: usize, photo_bytes: u64) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Return accumulated directory entries only after the server confirms the search completed.
+/// A size limit or any other terminal error means the selection is incomplete.
+fn finish_directory_fetch(
+    url: &str,
+    result: &ldap3::LdapResult,
+    users: Vec<RawUser>,
+) -> Result<Vec<RawUser>, AppError> {
+    if result.rc == 0 {
+        Ok(users)
+    } else {
+        Err(classify_search_result(url, result))
+    }
+}
+
 /// Full cycle of selecting catalog users with paginated search.
 ///
 /// `progress` is called after each page is received - used
@@ -167,11 +181,7 @@ where
         }
 
         let finish_result = stream.finish().await;
-        // rc == 4 (sizeLimitExceeded) is not expected with paginated search,
-        // but it is not fatal either: we already received the data.
-        if finish_result.rc != 0 && finish_result.rc != 4 {
-            return Err(classify_search_result(&session.url, &finish_result));
-        }
+        let users = finish_directory_fetch(&session.url, &finish_result, users)?;
 
         info!(
             count = users.len(),
@@ -273,6 +283,101 @@ pub async fn test_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn terminal_result(rc: u32) -> ldap3::LdapResult {
+        ldap3::LdapResult {
+            rc,
+            matched: String::new(),
+            text: "synthetic completion".into(),
+            refs: vec![],
+            ctrls: vec![],
+        }
+    }
+
+    fn fetched_user(guid: &str, usn: i64) -> RawUser {
+        RawUser {
+            dn: format!("CN={guid},DC=example"),
+            object_guid: guid.into(),
+            sam_account_name: Some(guid.into()),
+            first_name: None,
+            last_name: None,
+            middle_name: None,
+            display_name: Some(guid.into()),
+            title: None,
+            department: None,
+            company: None,
+            office: None,
+            email: None,
+            ip_phone: None,
+            phone_external: None,
+            phone_mobile: None,
+            manager_dn: None,
+            pager: None,
+            user_account_control: None,
+            usn_changed: Some(usn),
+            photo: None,
+        }
+    }
+
+    #[test]
+    fn incomplete_directory_fetch_cannot_replace_or_merge_rows() {
+        use crate::services::{db::Db, records::build_records};
+
+        for full in [true, false] {
+            let db = Db::open_in_memory().expect("test database");
+            let org = "Synthetic directory";
+            db.replace_org_users_deferred(org, &build_records(vec![fetched_user("old", 417)]))
+                .expect("seed cache");
+
+            for rc in [3, 4, 11] {
+                // The same terminal gate and write operations used by sync.
+                let result = finish_directory_fetch(
+                    "ldaps://example.invalid",
+                    &terminal_result(rc),
+                    vec![fetched_user("new", 900)],
+                )
+                .and_then(|users| {
+                    let records = build_records(users);
+                    if full {
+                        db.replace_org_users_deferred(org, &records)
+                    } else {
+                        db.merge_org_users_deferred(org, &records)
+                    }
+                });
+                assert!(matches!(result, Err(AppError::LdapProtocol(_))));
+                assert!(db.get_by_id("old").is_ok());
+                assert!(db.get_by_id("new").is_err());
+                let meta = db.sync_meta().expect("metadata");
+                assert_eq!(meta.len(), 1);
+                assert_eq!(meta[0].last_usn, Some(417));
+            }
+
+            // A complete result uses the same path and advances the cursor.
+            let users = finish_directory_fetch(
+                "ldaps://example.invalid",
+                &terminal_result(0),
+                vec![fetched_user("new", 900)],
+            )
+            .expect("complete selection");
+            let records = build_records(users);
+            if full {
+                db.replace_org_users_deferred(org, &records)
+            } else {
+                db.merge_org_users_deferred(org, &records)
+            }
+            .expect("successful write");
+            assert_eq!(db.get_by_id("old").is_ok(), !full);
+            assert!(db.get_by_id("new").is_ok());
+            assert_eq!(db.sync_meta().expect("metadata")[0].last_usn, Some(900));
+        }
+    }
+
+    #[test]
+    fn complete_empty_directory_fetch_is_valid() {
+        let users = finish_directory_fetch("ldaps://example.invalid", &terminal_result(0), vec![])
+            .expect("complete empty selection");
+        assert!(users.is_empty());
+    }
 
     #[test]
     fn builds_full_and_incremental_filters() {

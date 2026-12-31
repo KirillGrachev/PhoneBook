@@ -841,6 +841,35 @@ fn delta_merge_does_not_delete_absent_users_and_tracks_usn() {
 }
 
 #[test]
+fn empty_full_sync_clears_old_cursor_but_empty_delta_retains_it() {
+    let db = Db::open_in_memory().expect("in-memory DB");
+    let mut existing = record("fixture-guid", "Synthetic", "Synthetic Contact", "IT", "11");
+    existing.usn_changed = Some(417);
+    db.replace_org_users("Synthetic", std::slice::from_ref(&existing))
+        .unwrap();
+    let before = db.sync_meta().unwrap().remove(0);
+    assert_eq!(before.last_usn, Some(417));
+
+    db.merge_org_users("Synthetic", &[]).unwrap();
+    let delta = db.sync_meta().unwrap().remove(0);
+    assert_eq!(delta.last_usn, Some(417));
+    assert_eq!(delta.last_count, Some(1));
+
+    db.replace_org_users("Synthetic", &[]).unwrap();
+    let empty = db.sync_meta().unwrap().remove(0);
+    assert_eq!(empty.last_usn, None);
+    assert_eq!(empty.last_count, Some(0));
+    assert!(empty.last_full_sync_at.is_some());
+    assert_eq!(db.search(SearchParams::default()).unwrap().total, 0);
+
+    existing.usn_changed = Some(30);
+    db.replace_org_users("Synthetic", &[existing]).unwrap();
+    let fresh = db.sync_meta().unwrap().remove(0);
+    assert_eq!(fresh.last_usn, Some(30));
+    assert_eq!(fresh.last_count, Some(1));
+}
+
+#[test]
 fn organizations_are_distinct_and_sorted() {
     let db = sample_db();
     let orgs = db.list_organizations().expect("orgs");

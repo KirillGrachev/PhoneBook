@@ -151,7 +151,18 @@ impl Db {
         Ok(removed)
     }
 
+    #[cfg(test)]
     pub fn set_sync_error(&self, organization: &str, message: &str) -> Result<(), AppError> {
+        self.set_sync_error_deferred(organization, message)?;
+        self.flush()
+    }
+
+    /// The caller can flush after releasing the configuration commit guard.
+    pub(crate) fn set_sync_error_deferred(
+        &self,
+        organization: &str,
+        message: &str,
+    ) -> Result<(), AppError> {
         let conn = self.lock();
         // The source is created even on a failed first sync —
         // the error must be visible in settings.
@@ -162,8 +173,6 @@ impl Db {
              ON CONFLICT(source_id) DO UPDATE SET last_error = excluded.last_error",
             rusqlite::params![source_id, sanitize_sync_error(message)],
         )?;
-        drop(conn);
-        self.flush()?;
         Ok(())
     }
 
@@ -454,9 +463,10 @@ fn upsert_sync_meta(
             last_sync_at      = excluded.last_sync_at,
             last_count        = excluded.last_count,
             last_error        = NULL,
-            last_usn          = COALESCE(excluded.last_usn, sync_meta.last_usn),
+            last_usn          = CASE WHEN ?6 THEN excluded.last_usn
+                                     ELSE COALESCE(excluded.last_usn, sync_meta.last_usn) END,
             last_full_sync_at = COALESCE(excluded.last_full_sync_at, sync_meta.last_full_sync_at)",
-        rusqlite::params![source_id, now, count as i64, last_usn, full_at],
+        rusqlite::params![source_id, now, count as i64, last_usn, full_at, full],
     )?;
     Ok(())
 }
