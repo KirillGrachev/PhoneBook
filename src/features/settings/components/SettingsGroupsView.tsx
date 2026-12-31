@@ -9,6 +9,7 @@ import type { OrgGroupsFileDto } from '@/api/contracts';
 import { CopyButton } from '@/components/CopyButton';
 import { useOrganizations } from '@/hooks/useDirectory';
 import { translateBackendError } from '@/lib/errors';
+import { ExchangeFileError, readExchangeFile } from '@/lib/exchangeFile';
 import {
   buildOrgGroupsFile,
   mergeOrgGroups,
@@ -118,18 +119,20 @@ export function SettingsGroupsView() {
     }
     setShareBusy('import');
     try {
-      const content = await file.text();
+      const content = await readExchangeFile(file);
       const parsed = isTauri()
         ? await configApi.parseOrgGroupsFile(content)
         : validateOrgGroupsFile(JSON.parse(content));
       applyImportedFile(parsed);
     } catch (importError) {
       const reason =
-        importError instanceof OrgGroupsFileError
-          ? importError.message
-          : importError instanceof SyntaxError
-            ? t('settings.orgGroupsImportNotJson')
-            : translateBackendError(importError, t);
+        importError instanceof ExchangeFileError
+          ? t(importError.translationKey)
+          : importError instanceof OrgGroupsFileError
+            ? importError.message
+            : importError instanceof SyntaxError
+              ? t('settings.orgGroupsImportNotJson')
+              : translateBackendError(importError, t);
       toast.error(t('settings.orgGroupsImportFailed', { reason }), {
         id: 'org-groups-import-error',
         duration: 8000,

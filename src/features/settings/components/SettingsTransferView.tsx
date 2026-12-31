@@ -10,6 +10,7 @@ import type { AppConfigDto } from '@/api/contracts';
 import { DIRECTORY_QUERY_KEYS } from '@/hooks/useSyncStatus';
 import { buildConfigPatch, parseConfigFileContent, renderConfigFile } from '@/lib/configExchange';
 import { translateBackendError } from '@/lib/errors';
+import { ExchangeFileError, readExchangeFile } from '@/lib/exchangeFile';
 import { cn } from '@/lib/utils';
 import { flushConfigSave } from '@/store/configStorage';
 import { useAppStore } from '@/store/useAppStore';
@@ -99,7 +100,7 @@ export function SettingsTransferView() {
     }
     setTransferBusy('import');
     try {
-      const content = await file.text();
+      const content = await readExchangeFile(file);
       const config = isTauri()
         ? await configApi.parseConfigFile(content)
         : parseConfigFileContent(content, t('settings.transferImportFailed'));
@@ -121,10 +122,13 @@ export function SettingsTransferView() {
       invalidateDirectory();
       toast.success(t('settings.transferImported'), { description: t('settings.transferImportedNote') });
     } catch (error) {
-      toast.error(
-        error instanceof Error && error.name === 'ConfigFileError' ? error.message : translateBackendError(error, t),
-        { id: 'config-import-error' },
-      );
+      const reason =
+        error instanceof ExchangeFileError
+          ? t(error.translationKey)
+          : error instanceof Error && error.name === 'ConfigFileError'
+            ? error.message
+            : translateBackendError(error, t);
+      toast.error(reason, { id: 'config-import-error' });
     } finally {
       setTransferBusy(null);
     }

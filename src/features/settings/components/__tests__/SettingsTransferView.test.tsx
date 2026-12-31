@@ -76,8 +76,7 @@ describe('SettingsTransferView', () => {
     expect(fileInput).toBeTruthy();
 
     const fakeFile = new File(['{}'], 'config.json', { type: 'application/json' });
-    // Mock text() to resolve '{}' so the component can read the file content.
-    fakeFile.text = vi.fn().mockResolvedValue('{}');
+    fakeFile.arrayBuffer = vi.fn().mockResolvedValue(new TextEncoder().encode('{}').buffer);
 
     fireEvent.change(fileInput, { target: { files: [fakeFile] } });
 
