@@ -5,6 +5,52 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.42]
+
+### Directory ownership and privacy
+
+- LDAP and external XML cache rows are shown only for the current verified
+  directory or source owner. Connection, credential, source and visibility
+  changes retire obsolete results, including delayed searches, contact cards,
+  duplicate previews and saved-contact actions.
+- Favorites and manually entered contact fields use a separate authenticated,
+  encrypted owner-bound store. Legacy values are retained encrypted but are
+  not automatically reassociated by GUID; users may need to add them again.
+  Offline access requires verifiable same-owner evidence. Unverified external
+  origins and authentication contexts are scoped to a complete current-process
+  import. Older binaries do not enforce these ownership checks.
+- Reject cross-source GUID collisions before writing and preserve existing data
+  when ownership, migration or validation cannot be established. External XML
+  cache ownership includes the opened source and exact row provenance, not
+  merely a configured path or GUID.
+
+### Synchronization correctness
+
+- Retire in-progress synchronization after connection or credential changes,
+  including A-to-B-to-A changes, without disrupting unrelated UI preferences.
+- Compare actual persisted content and search indexes during full refreshes;
+  equal numeric USNs on different controllers no longer hide changed records.
+- Validate bounded LDAP paging controls, cookies and terminal results before
+  committing complete results. Malformed or incomplete responses and unresolved
+  referrals cannot replace a valid cache.
+- Parse LDAP integer values as decimal; invalidate legacy cursors and reuse
+  incremental watermarks only in the current process with verified same-session
+  controller, invocation and authenticated-principal evidence. Otherwise use a
+  complete refresh at the normal due cadence; empty successful sources do not
+  trigger a repeated refresh every scheduler tick.
+
+### Performance and verification
+
+- Indexed visible-source queries preserve exact filtering, label provenance
+  and ordering without per-contact owner scans. Stable full refreshes avoid
+  unnecessary row and search-index writes. Synthetic 5,000- and 50,000-record
+  comparisons validate representative query and refresh paths; they are not
+  a benchmark of live directory performance.
+- Added native, frontend and browser regressions for owner changes, recovery,
+  collisions, stale contact actions and duplicate-dialog generation changes.
+  Updated the owner decoder for the current strict Rust lint and modeled the
+  visibility protocol in the browser fixture.
+
 ## [0.2.41]
 
 ### Localization
@@ -750,7 +796,8 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.41...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.42...HEAD
+[0.2.42]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.41...v0.2.42
 [0.2.41]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.40...v0.2.41
 [0.2.40]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.39...v0.2.40
 [0.2.39]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.38...v0.2.39
