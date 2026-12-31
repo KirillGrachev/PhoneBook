@@ -7,9 +7,6 @@
 ; close itself. Both commands are safe when the app is not running: a non-zero
 ; exit code is ignored.
 
-; The final-page checkbox text is Russian because this installer is ru-RU.
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить KMAruda PhoneBook"
-
 !macro NSIS_HOOK_PREINIT
   ; Instead of the stock "Nullsoft Install System v3.11" footer, use the product
   ; name: installer pages should show the product, not NSIS.

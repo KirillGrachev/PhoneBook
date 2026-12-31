@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<WixLocalization Culture="hu-HU" Codepage="65001" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="TauriLanguage">1038</String>
+  <String Id="TauriCodepage">1250</String>
+  <String Id="LaunchApp">A(z) KMAruda PhoneBook indítása</String>
+  <String Id="DowngradeErrorMessage">A(z) KMAruda PhoneBook újabb verziója már telepítve van.</String>
+  <String Id="PathEnvVarFeature">A(z) KMAruda PhoneBook telepítési mappájának hozzáadása a PATH változóhoz.</String>
+  <String Id="InstallAppFeature">A(z) KMAruda PhoneBook telepítése.</String>
+</WixLocalization>

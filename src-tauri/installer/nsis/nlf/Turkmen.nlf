@@ -1,0 +1,191 @@
+﻿# Header, don't edit
+NLF v6
+# Start editing here
+# Language ID
+1090
+# Font and size - dash (-) means default
+-
+-
+# Codepage - dash (-) means ASCII code page
+-
+# RTL - anything else than RTL means LTR
+-
+# Translation by ..... (any credits should go here)
+# ^Branding
+Nullsoft Install System %s
+# ^SetupCaption
+$(^Name) Gurnaşy
+# ^UninstallCaption
+$(^Name) Göçürme
+# ^LicenseSubCaption
+: Lisenziýa ylalaşygy
+# ^ComponentsSubCaption
+: Gurnama opsiýalary
+# ^DirSubCaption
+: Gurnama Papkasy
+# ^InstallingSubCaption
+: Gurnanylýar
+# ^CompletedSubCaption
+: Tamamlandy
+# ^UnComponentsSubCaption
+: Kaldyryş Sazlamalary
+# ^UnDirSubCaption
+: Godyryş papkasy
+# ^ConfirmSubCaption
+: Tassyklama
+# ^UninstallingSubCaption
+: Godyrylýar
+# ^UnCompletedSubCaption
+: Tamamlanidy
+# ^BackBtn
+&Yza <
+# ^NextBtn
+&Inderi >
+# ^AgreeBtn
+Men &razylaşýaryn
+# ^AcceptBtn
+Lisenziýa ylalaşynyň şertlerini &kabul edýärin
+# ^DontAcceptBtn
+Lizensiýa ylalaşykynyň şertlerini &kabul etmeýärin
+# ^InstallBtn
+&Gurnak
+# ^UninstallBtn
+&Gurnagy aýyrmak
+# ^CancelBtn
+Ýatyr
+# ^CloseBtn
+&Ýap
+# ^BrowseBtn
+&Gözle...
+# ^ShowDetailsBtn
+&Jikme-jiklikleri görkeziň
+# ^ClickNext
+Dowam etmek üçin Indiki düwmä basyň.
+# ^ClickInstall
+Gurnamagy başlamak üçin "Gurna" düwmesini basyň.
+# ^ClickUninstall
+Gurnamagy aýyrmak üçin "Aýyr" düwmesini basyň.
+# ^Name
+At
+# ^Completed
+Tamamlendi
+# ^LicenseText
+$(^NameDA) gurulmazdan öň lisenziýa ylalaşygyny gözden geçiriň. Ylalaşygyň ähli şertlerini kabul edýän bolsaňyz, Men kabul edýärin düwmesine basyň.
+# ^LicenseTextCB
+$(^NameDA) gurulmazdan öň lisenziýa ylalaşygyny gözden geçiriň. Ylalaşygyň ähli şertlerini kabul edýän bolsaňyz, aşyndaky alamat gutjygyny basyň. $_CLICK
+# ^LicenseTextRB
+$(^NameDA) gurulmazdan öň lisenziýa ylalaşygyny gözden geçiriň. Ylalaşygyň ähli şertlerini kabul edýän bolsaňyz, aşyndaky birinji warianty saýlaň. $_CLICK
+# ^UnLicenseText
+$(^NameDA) aýrylmazdan öň lisenziýa ylalaşygyny gözden geçiriň. Ylalaşygyň ähli şertlerini kabul edýän bolsaňyz, Men kabul edýärin düwmesine basyň.
+# ^UnLicenseTextCB
+$(^NameDA) programmasyny aýyrmazdan öň lisenizaalaşma ylalaşygyny gözden geçiriň. Ylalaşygyň ähli şertlerini kabul edýän bolsaňyz, aşakdaky barlag gutjygyny basyň. $_CLICK
+# ^UnLicenseTextRB
+$(^NameDA) programmasyny aýyrmazdan öň lisenizaalaşma ylalaşygyny gözden geçiriň. Ylalaşygyň ähli şertlerini kabul edýän bolsaňyz, aşakdaky wariantlaryň birinjisini saýlaň. $_CLICK
+# ^Custom
+Özel
+# ^ComponentsText
+Ýüklemek isleýän komponentleriňizi alamatlaň, ýüklemek islemeýän komponentleriňizi alamaty aýyň. $_CLICK
+# ^ComponentsSubText1
+Ornatma görnüşini saýlaň:
+# ^ComponentsSubText2_NoInstTypes
+Ornatmak üçin komponentleri saýlaň:
+# ^ComponentsSubText2
+Ýa-da ornatmak isleýän goşmaça komponentleri saýlaň:
+# ^UnComponentsText
+Ornatmak isleýän komponentleriňizi belläň we ornatmak islemeýän komponentleriňiziň belligini aýyryň. $_CLICK
+# ^UnComponentsSubText1
+Aýyrmagyň görnüşini saýlaň:
+# ^UnComponentsSubText2_NoInstTypes
+Aýyrmak üçin komponentleri saýlaň:
+# ^UnComponentsSubText2
+Ýa-da aýyrmak isleýän goşmaça komponentleriňizi saýlaň:
+# ^DirText
+Gurnama $(^NameDA) şu goltuga gurnaýar. Başka bir goltuga gurnamak üçin Gözlemek düwmesine basyň we başka goltuk saýlaň. $_CLICK
+# ^DirSubText
+Belgilen galkan
+# ^DirBrowseText
+$(^NameDA) ýerleşdirmek üçin galkany saýlaň:
+# ^UnDirText
+Gurnaş $(^NameDA) şu galkandan aýrylýar. Başga bir galkandan aýyrmak üçin Gözlemek düwmesine basyň we başga galkan saýlaň. $_CLICK
+# ^UnDirSubText
+""
+# ^UnDirBrowseText
+$(^NameDA) aýyrmak üçin galkany saýlaň:
+# ^SpaceAvailable
+"Elýeterli boş ýer: "
+# ^SpaceRequired
+"Talap edilýän boş ýer: "
+# ^UninstallingText
+$(^NameDA) şu aşakdaky papkadan godyrylar. $_CLICK
+# ^UninstallingSubText
+Şu papkadan godyrylýar:
+# ^FileError
+Ýazmak üçin faýly açanda ýalňyşlyk: \r\n\r\n$0\r\n\r\nInstalýasiýany bes etmek üçin Abort düwmesini basyň,\r\ntäzeden synanyşmak üçin Retry, ýa-da\r\nbu faýly geçirmek üçin Ignore basyň.
+# ^FileError_NoIgnore
+Ýazmak üçin faýly açanda ýalňyşlyk: \r\n\r\n$0\r\n\r\nTäzeden synanyşmak üçin Retry basyň, ýa-da\r\nInstalýasiýany bes etmek üçin Cancel basyň.
+# ^CantWrite
+"Ýazyp bolmaýar: "
+# ^CopyFailed
+Göçüriş şowsuz boldy
+# ^CopyTo
+"Göçürilýär: "
+# ^Registering
+"Bellige goýulýar: "
+# ^Unregistering
+"Belligi aýrylýar: "
+# ^SymbolNotFound
+"Simwol tapylmady: "
+# ^CouldNotLoad
+"Ýüklenip bilinmedi: "
+# ^CreateFolder
+"Papka döredilýär: "
+# ^CreateShortcut
+"Gysga ýol döredilýär: "
+# ^CreatedUninstaller
+"Uninstaller döredildi: "
+# ^Delete
+"Fayly pozmak: "
+# ^DeleteOnReboot
+"Gaýtadan goşlanda pozmak: "
+# ^ErrorCreatingShortcut
+"Çaltgy ýol döretmekde ýalňyşlyk: "
+# ^ErrorCreating
+"Döretmekde ýalňyşlyk: "
+# ^ErrorDecompressing
+Maglumatlar dekompressirlenende ýalňyşlyk! Installer zeperlenendirmi?
+# ^ErrorRegistering
+DLL hasaba almakda ýalňyşlyk
+# ^ExecShell
+"ExecShell: "
+# ^Exec
+"Ýerine ýetirmek: "
+# ^Extract
+"Çykarylýar: "
+# ^ErrorWriting
+"Çykarylýar: faýla ýazmakda ýalňyşlyk "
+# ^InvalidOpcode
+Gurnaýjy bozuldy: nädogry opcode
+# ^NoOLE
+"Şonuň üçin OLE ýok: "
+# ^OutputFolder
+"Çykýan papka: "
+# ^RemoveFolder
+"Papkany aýyrmak: "
+# ^RenameOnReboot
+"Täzeden goşulanda adyny üýtgetmek: "
+# ^Rename
+"Adyny üýtgetmek: "
+# ^Skipped
+"Atlandy: "
+# ^CopyDetails
+Detallary bufera göçürmek
+# ^LogInstall
+Gurnama prosesini žurnala ýazmak
+# ^Byte
+B
+# ^Kilo
+ K
+# ^Mega
+ M
+# ^Giga
+ G

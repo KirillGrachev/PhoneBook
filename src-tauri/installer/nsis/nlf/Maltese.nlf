@@ -1,0 +1,191 @@
+﻿# Header, don't edit
+NLF v6
+# Start editing here
+# Language ID
+1082
+# Font and size - dash (-) means default
+-
+-
+# Codepage - dash (-) means ASCII code page
+-
+# RTL - anything else than RTL means LTR
+-
+# Translation by ..... (any credits should go here)
+# ^Branding
+Nullsoft Install System %s
+# ^SetupCaption
+$(^Name) Setup
+# ^UninstallCaption
+$(^Name) Diżinstallazzjoni
+# ^LicenseSubCaption
+:: Ftehim tal-Liċenzja
+# ^ComponentsSubCaption
+:: Għażliet tal-Installazzjoni
+# ^DirSubCaption
+: Kartella tal-Installazzjoni
+# ^InstallingSubCaption
+: Jinstalla
+# ^CompletedSubCaption
+: Tlesta
+# ^UnComponentsSubCaption
+: Għażliet ta' Diinstallazzjoni
+# ^UnDirSubCaption
+: Kartella tad-Diżżallazzjoni
+# ^ConfirmSubCaption
+: Konferma
+# ^UninstallingSubCaption
+: Qed Jiżżalla
+# ^UnCompletedSubCaption
+: Ikkompleta
+# ^BackBtn
+< &Lura
+# ^NextBtn
+&Li jmiss >
+# ^AgreeBtn
+Jien &naħlaq
+# ^AcceptBtn
+Jien &naċċetta t-termini tal-Ftehim tal-Liċenzja
+# ^DontAcceptBtn
+Jien &ma naċċettax il-kundizzjonijiet tal-Ftehim tal-Liċenzja
+# ^InstallBtn
+&Installa
+# ^UninstallBtn
+&Neħħi l-istallazzjoni
+# ^CancelBtn
+Ikkanċella
+# ^CloseBtn
+&Agħlaq
+# ^BrowseBtn
+A&għżel...
+# ^ShowDetailsBtn
+Uri &dettalji
+# ^ClickNext
+Agħfas Iliedu biex tkompli.
+# ^ClickInstall
+Agħfas Installa biex tibda l-istallazzjoni.
+# ^ClickUninstall
+Agħfas Diżinstalla biex tibda d-diżinstallazzjoni.
+# ^Name
+Isem
+# ^Completed
+Ikkompletat
+# ^LicenseText
+Jekk jogħġbok irreaqad il-ftehim tal-liċenzja qabel ma tibda l-installazzjoni ta' $(^NameDA). Jekk taċċetta l-kundizzjonijiet kollha tal-ftehim, ikklikkja Naqbel.
+# ^LicenseTextCB
+Jekk jogħġbok irreaqad il-ftehim tal-liċenzja qabel ma tibda l-installazzjoni ta' $(^NameDA). Jekk taċċetta l-kundizzjonijiet kollha tal-ftehim, ikklikkja l-kaxxa tal-ċekkar ta'hawn taħt. $_CLICK
+# ^LicenseTextRB
+Jekk jogħġbok irreaqad il-ftehim tal-liċenzja qabel ma tibda l-installazzjoni ta' $(^NameDA). Jekk taċċetta l-kundizzjonijiet kollha tal-ftehim, agħżel l-ewwel għażla ta'hawn taħt. $_CLICK
+# ^UnLicenseText
+Jekk jogħġbok irreaqad il-ftehim tal-liċenzja qabel li tneħħi $(^NameDA). Jekk taċċetta l-kundizzjonijiet kollha tal-ftehim, ikklikkja Naqbel.
+# ^UnLicenseTextCB
+Jekk jogħġbok irrevedi l-ftehim tal-liċenzja qabel ma tneħħi l-$(^NameDA). Jekk taċċetta l-kundizzjonijiet kollha tal-ftehim, ikklikkja l-kaxxa tal-ċekjau li hemm hawn taħt. $_CLICK
+# ^UnLicenseTextRB
+Jekk jogħġbok irrevedi l-ftehim tal-liċenzja qabel ma tneħħi l-$(^NameDA). Jekk taċċetta l-kundizzjonijiet kollha tal-ftehim, agħżel l-ewwel għażla li hemm hawn taħt. $_CLICK
+# ^Custom
+Personalizzat
+# ^ComponentsText
+Iċċekja l-komponenti li trid tinnistalla u neħħi l-ċekjau mill-komponenti li ma trid tinnistalla. $_CLICK
+# ^ComponentsSubText1
+Agħżel it-tip ta' install:
+# ^ComponentsSubText2_NoInstTypes
+Agħżel il-komponenti li trid tinstallja:
+# ^ComponentsSubText2
+Jew, agħżel il-komponenti fakultattivi li trid tinstallja:
+# ^UnComponentsText
+Agħżel il-komponenti li trid tneħħi u ma tagħżilx dawk li ma tridx tneħħi. $_CLICK
+# ^UnComponentsSubText1
+Agħżel it-tip ta' diġallazzjoni:
+# ^UnComponentsSubText2_NoInstTypes
+Agħżel il-komponenti li trid tneħħi:
+# ^UnComponentsSubText2
+Jew, agħżel il-komponenti fakultattivi li trid tneħħi:
+# ^DirText
+L-Setup se jwaħħal l-$(^NameDA) fil-kartella li ġejja. Biex twaħħal f'kartella differenti, ikklikkja Browse agħżel kartella oħra. $_CLICK
+# ^DirSubText
+Kartella tad-Destinazzjoni
+# ^DirBrowseText
+Agħżel il-kartella fejn trid t'isinstalla $(^NameDA):
+# ^UnDirText
+Il-Setup se jneħħi l-$(^NameDA) mill-kartella li ġejja. Biex tneħħih minn kartella differenti, ikklikkja Fuq Browse u agħżel kartella oħra. $_CLICK
+# ^UnDirSubText
+""
+# ^UnDirBrowseText
+Agħżel il-kartella minn fejn trid tneħħi l-$(^NameDA):
+# ^SpaceAvailable
+"Spazju disponibbli: "
+# ^SpaceRequired
+"Spazju meħtieġ: "
+# ^UninstallingText
+$(^NameDA) se jitneħħa mill-kartella li ġejja. $_CLICK
+# ^UninstallingSubText
+Qed jitneħħa minn:
+# ^FileError
+Żball fil-ftuħ tal-fajl għall-kitba: \r\n\r\n$0\r\n\r\nAgħfas Abort biex twaqqaf l-istallazzjoni,\r\nRetry biex tipprova mill-ġdid, jew\r\nIgnore biex taqbeż dan il-fajl.
+# ^FileError_NoIgnore
+Żball fil-ftuħ tal-fajl għall-kitba: \r\n\r\n$0\r\n\r\nAgħfas Retry biex tipprova mill-ġdid, jew\r\nCancel biex twaqqaf l-istallazzjoni.
+# ^CantWrite
+"Ma jistax jikteb: "
+# ^CopyFailed
+In-każja falliet
+# ^CopyTo
+"Ikkjega fi "
+# ^Registering
+"Qed jiġi reġistrat: "
+# ^Unregistering
+"Qed jitneħħa r-reġistrazzjoni: "
+# ^SymbolNotFound
+"Ma nstabx is-simbolu: "
+# ^CouldNotLoad
+"Ma setgħax jitella': "
+# ^CreateFolder
+"Oħloq kartella: "
+# ^CreateShortcut
+"Oħloq skurċisit: "
+# ^CreatedUninstaller
+"Inħoloq neħħiċ: "
+# ^Delete
+"Ħassar il-fajl: "
+# ^DeleteOnReboot
+"Ħassar bl-avvjareġ mill-ġdid: "
+# ^ErrorCreatingShortcut
+"Żball fil-ħolqien tal-aċċessuriku: "
+# ^ErrorCreating
+"Żball fil-ħolqien ta': "
+# ^ErrorDecompressing
+Żball fid-dekompressjoni tad-dejta! L-installatur korrott?
+# ^ErrorRegistering
+Żball fir-reġistrazzjoni tad-DLL
+# ^ExecShell
+"ExecShell: "
+# ^Exec
+"Wettaq: "
+# ^Extract
+"Estrazzjoni: "
+# ^ErrorWriting
+"Estrazzjoni: żball fil-kitba fuq il-fajl "
+# ^InvalidOpcode
+L-installatur korrutt: opcode invalidu
+# ^NoOLE
+"Ebda OLE għal: "
+# ^OutputFolder
+"Kartella tal-ħruġ: "
+# ^RemoveFolder
+"Neħmi l-kartella: "
+# ^RenameOnReboot
+"Isemmi mill-ġdid wara t-tneneġġ: "
+# ^Rename
+"Isemmi: "
+# ^Skipped
+"Vmessa: "
+# ^CopyDetails
+Ikkopja d-Dettalji fil-Clipboard
+# ^LogInstall
+Irreġistra l-proċess ta' install
+# ^Byte
+B
+# ^Kilo
+ K
+# ^Mega
+ M
+# ^Giga
+ G

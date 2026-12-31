@@ -138,6 +138,13 @@ jobs:
           ./scripts/package-windows-release.ps1 -SbomPath "artifacts/sbom/npm.cdx.json"
           git diff --exit-code HEAD --
 
+      - name: Retain localization verification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-evidence
+          path: artifacts/release-evidence
+          if-no-files-found: error
+
       - name: Publish verified draft release
         shell: pwsh
         env:
@@ -158,7 +165,8 @@ jobs:
           if (($tagLine -split '\s+')[0] -ne $env:RELEASE_COMMIT) { throw "Remote tag changed" }
           $existing = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
           if ($existing -contains $tag) { throw "Release already exists" }
-          ./scripts/verify-release-assets.ps1 -Directory "artifacts/release" -Version $version -RequireSbom
+          $e = 'artifacts/release-evidence'
+          node scripts/verify-release-assets.mjs artifacts/release $version "$e/metadata.json" "$e/tauri.release-locales.json" "$e/installer-with-custom-languages.nsi" "$e/custom-nsis.log"
           $files = @(Get-ChildItem -LiteralPath "artifacts/release" -File | Sort-Object Name)
           $paths = @($files.FullName)
           gh release create $tag --verify-tag --draft --title $tag --notes-file $notes @paths
@@ -169,7 +177,8 @@ jobs:
           $draft = @($releases | Where-Object { $_.tag_name -ceq $tag -and $_.draft })
           if ($draft.Count -ne 1) { throw "Expected one new draft release" }
           $uploaded = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases/$($draft[0].id)/assets?per_page=100" --jq '.[] | {name,size,digest,state}' | ForEach-Object { $_ | ConvertFrom-Json })
-          ./scripts/verify-release-assets.ps1 -Directory "artifacts/release" -Version $version -RequireSbom -Uploaded $uploaded
+          ConvertTo-Json -InputObject $uploaded -Depth 4 | Set-Content -LiteralPath "$e/uploaded.json" -Encoding utf8
+          node scripts/verify-release-assets.mjs artifacts/release $version "$e/metadata.json" "$e/tauri.release-locales.json" "$e/installer-with-custom-languages.nsi" "$e/custom-nsis.log" "$e/uploaded.json"
           # Publish the explicitly verified draft by ID rather than reselecting it by name.
           $published = gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($draft[0].id)" -F draft=false --jq '{id,tag_name,draft}' | ConvertFrom-Json
           if ($published.id -ne $draft[0].id -or $published.tag_name -cne $tag -or $published.draft -ne $false) { throw "Release publication was not confirmed" }

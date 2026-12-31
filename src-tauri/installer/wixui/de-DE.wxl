@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<WixLocalization Culture="de-DE" Codepage="65001" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="TauriLanguage">1031</String>
+  <String Id="TauriCodepage">1252</String>
+  <String Id="LaunchApp">KMAruda PhoneBook starten</String>
+  <String Id="DowngradeErrorMessage">Eine neuere Version von KMAruda PhoneBook ist bereits installiert.</String>
+  <String Id="PathEnvVarFeature">Installationsordner von KMAruda PhoneBook zu PATH hinzufügen.</String>
+  <String Id="InstallAppFeature">KMAruda PhoneBook installieren.</String>
+</WixLocalization>

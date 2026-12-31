@@ -31,11 +31,19 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           git diff --exit-code HEAD --
-          ./scripts/package-windows-release.ps1
+          New-Item -ItemType Directory -Path artifacts/sbom | Out-Null
+          npm sbom --sbom-format cyclonedx | Set-Content -LiteralPath artifacts/sbom/npm.cdx.json -Encoding utf8
+          ./scripts/package-windows-release.ps1 -SbomPath artifacts/sbom/npm.cdx.json
           git diff --exit-code HEAD --
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-dry-run
           path: artifacts/release/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-localization-evidence
+          path: artifacts/release-evidence
           if-no-files-found: error
