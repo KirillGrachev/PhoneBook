@@ -10,6 +10,7 @@
 //! * When an organization is deleted, its secret is guaranteed to be removed from the keyring.
 pub(crate) mod crypto;
 mod embedded;
+mod exchange_contract;
 mod model;
 pub(crate) mod share;
 pub(crate) mod store;

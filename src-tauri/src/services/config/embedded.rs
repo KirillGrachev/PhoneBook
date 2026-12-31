@@ -1,28 +1,15 @@
 //! Embedded configuration profile (only builds with `--features embedded-config`).
 //!
 //! Payload is a regular `kmaruda-phonebook/config` export file obtained via the
-//! "Export configuration" button on the reference machine. Secrets are not
-//! included: `ConfigShareFile::parse` resets `hasPassword`.
+//! "Export configuration" button on the reference machine. The build embeds only
+//! validated model fields, excluding unknown fields and clearing credential flags.
 
 #[cfg(feature = "embedded-config")]
-use serde::Deserialize;
-
+use super::exchange_contract::parse_config_share;
 use super::AppConfig;
-#[cfg(feature = "embedded-config")]
-use super::ConfigShareFile;
 
 #[cfg(feature = "embedded-config")]
 const EMBEDDED_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded-config.json"));
-
-/// Profile metadata not included in `AppConfig`.
-#[cfg(feature = "embedded-config")]
-#[derive(Debug, Default, Deserialize)]
-struct ProfileMeta {
-    #[serde(default)]
-    profile: Option<String>,
-    #[serde(default)]
-    revision: Option<u32>,
-}
 
 /// Parsed embedded profile.
 #[derive(Debug, Clone)]
@@ -36,14 +23,12 @@ pub struct EmbeddedProfile {
 pub fn profile() -> Option<EmbeddedProfile> {
     #[cfg(feature = "embedded-config")]
     {
-        let config = ConfigShareFile::parse(EMBEDDED_JSON)
-            .expect("embedded config profile must be a valid KMAruda config export");
-        let meta: ProfileMeta =
-            serde_json::from_str(EMBEDDED_JSON).expect("embedded config metadata must be valid");
+        let file = parse_config_share(EMBEDDED_JSON)
+            .expect("embedded profile was validated during the build");
         Some(EmbeddedProfile {
-            config,
-            name: meta.profile,
-            revision: meta.revision,
+            config: file.config,
+            name: file.profile,
+            revision: file.revision,
         })
     }
     #[cfg(not(feature = "embedded-config"))]
@@ -54,6 +39,26 @@ pub fn profile() -> Option<EmbeddedProfile> {
 
 #[cfg(all(test, feature = "embedded-config"))]
 mod tests {
+    #[test]
+    fn embedded_profile_is_typed_and_sanitized() {
+        let embedded: serde_json::Value =
+            serde_json::from_str(super::EMBEDDED_JSON).expect("valid embedded JSON");
+        let admitted = super::parse_config_share(super::EMBEDDED_JSON).expect("admitted profile");
+        assert_eq!(
+            embedded,
+            serde_json::to_value(&admitted).expect("typed embedded profile")
+        );
+        let profile = super::profile().expect("embedded profile");
+        assert_eq!(profile.name, admitted.profile);
+        assert_eq!(profile.revision, admitted.revision);
+        assert!(!profile.config.external_phonebook_enabled);
+        assert!(profile
+            .config
+            .ldap_configs
+            .iter()
+            .all(|org| !org.has_password && !org.allow_invalid_tls));
+    }
+
     #[test]
     fn embedded_profile_parses() {
         let profile = super::profile().expect("embedded profile");
