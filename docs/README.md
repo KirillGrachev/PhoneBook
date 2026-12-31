@@ -46,8 +46,10 @@ A browser demo mode with mock data is available for UI work.
   application log; AD passwords and encryption keys stay in the OS keyring;
   the WebView profile is removed at startup and on exit, and the legacy
   window-state file is deleted;
-- English and Russian interface, including English name transliteration in QR
-  vCards, light/dark/system themes and animation settings;
+- 35 interface languages, including English name transliteration in QR vCards,
+  light/dark/system themes and animation settings. The initial language is
+  English, independently of the installer selection; see
+  [localization](LOCALIZATION.md) and [installer languages](INSTALLER_LOCALES.md);
 - Montserrat typography and a currentColor icon set.
 
 ## Stack

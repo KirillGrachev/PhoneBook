@@ -5,6 +5,33 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.41]
+
+### Localization
+
+- Added 33 application interface languages, bringing the UI roster to 35.
+  The existing 35 installer languages remain available; the initial UI is
+  English independently of the installer language, and the user's preference
+  is retained across restarts and configuration exchange. Managed profiles
+  do not override the local language choice.
+- Language dictionaries are bundled locally and loaded on demand, with
+  coverage, plural and placeholder checks. Failed language loads retain the
+  last working interface. Error messages use localized stable codes where
+  available instead of raw technical details.
+- Extended locale-aware date/time formatting, the accessible language picker
+  and tests for rapid language changes and localization layout. The
+  translations are technically reviewed, not independently certified by
+  native speakers.
+
+### Synchronization correctness
+
+- Non-success terminal LDAP results are rejected before accumulated rows are
+  committed; intentional bounded diagnostic sampling remains available.
+- Revalidate the effective saved connection at cache commit time under the
+  configuration lock, and discard obsolete completion or error events.
+- A successful full synchronization with no rows clears the previous
+  incremental cursor.
+
 ## [0.2.40]
 
 ### Security and correctness
@@ -723,7 +750,9 @@ follows [Semantic Versioning](https://semver.org/).
   FTS5/trigram search, QR vCard, favorites, organization groups, external
   Yealink XML import and MSI/NSIS installers.
 
-[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.39...HEAD
+[Unreleased]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.41...HEAD
+[0.2.41]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.40...v0.2.41
+[0.2.40]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.39...v0.2.40
 [0.2.39]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.38...v0.2.39
 [0.2.38]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.37...v0.2.38
 [0.2.37]: https://github.com/KirillGrachev/PhoneBook/compare/v0.2.36...v0.2.37

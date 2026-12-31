@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "kmaruda-phonebook"
-version = "0.2.40"
+version = "0.2.41"
 dependencies = [
  "aes-gcm",
  "getrandom 0.2.17",
