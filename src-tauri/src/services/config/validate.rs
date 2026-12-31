@@ -110,46 +110,8 @@ pub(super) fn normalize_language(value: &str) -> String {
 /// (the frontend may have sent a draft chip), but an empty group name is a
 /// validation error: without a name the filter cannot be distinguished from another.
 pub(super) fn validate_org_groups(groups: Vec<OrgGroup>) -> Result<Vec<OrgGroup>, AppError> {
-    let mut validated = Vec::with_capacity(groups.len());
-    let mut seen_ids = std::collections::HashSet::new();
-    let mut seen_names = std::collections::HashSet::new();
-
-    for group in groups {
-        let id = group.id.trim().to_string();
-        if id.is_empty() {
-            return Err(AppError::Validation(
-                "Идентификатор группы организаций не может быть пустым".into(),
-            ));
-        }
-        if !seen_ids.insert(id.to_lowercase()) {
-            return Err(AppError::Validation(format!(
-                "Группа с идентификатором «{id}» указана дважды"
-            )));
-        }
-        let name = crate::services::tokens::collapse_spaces(group.name.trim());
-        if name.is_empty() {
-            return Err(AppError::Validation(
-                "Название группы организаций не может быть пустым".into(),
-            ));
-        }
-        if !seen_names.insert(name.to_lowercase()) {
-            return Err(AppError::Validation(format!(
-                "Группа организаций «{name}» указана дважды"
-            )));
-        }
-
-        let mut orgs = Vec::with_capacity(group.orgs.len());
-        let mut seen_orgs = std::collections::HashSet::new();
-        for org in group.orgs {
-            let org = crate::services::tokens::collapse_spaces(org.trim());
-            if org.is_empty() || !seen_orgs.insert(org.to_lowercase()) {
-                continue;
-            }
-            orgs.push(org);
-        }
-        validated.push(OrgGroup { id, name, orgs });
-    }
-    Ok(validated)
+    super::exchange_contract::normalize_org_groups(groups)
+        .map_err(|error| AppError::Validation(error.message().into()))
 }
 
 /// Binding the "KMAruda" tab to a group: the reference must point to

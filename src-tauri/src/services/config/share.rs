@@ -16,7 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+use super::exchange_contract::{parse_config_share, ExchangeConfigError, MAX_EXCHANGE_BYTES};
 use super::model::{AppConfig, OrgGroup};
+use super::validate::validate_org_groups;
+
+pub use super::exchange_contract::{ConfigShareFile, CONFIG_SHARE_FORMAT, CONFIG_SHARE_VERSION};
 
 /// Format marker: importing foreign JSON is rejected with a clear error.
 pub const SHARE_FORMAT: &str = "kmaruda-phonebook/org-groups";
@@ -24,9 +28,6 @@ pub const SHARE_FORMAT: &str = "kmaruda-phonebook/org-groups";
 pub const SHARE_VERSION: u32 = 1;
 /// File name suggested when exporting.
 pub const SHARE_FILE_NAME: &str = "kmaruda-org-groups.json";
-
-/// Maximum allowed size for an imported exchange file (10 MiB).
-const MAX_EXCHANGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Contents of the organization group exchange file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,70 +92,37 @@ impl OrgGroupsShareFile {
             }
         }
 
-        let file: Self = serde_json::from_str(content).map_err(|e| {
+        let mut file: Self = serde_json::from_str(content).map_err(|error| {
             AppError::Validation(format!(
-                "Файл групп организаций не является корректным JSON: {e}"
+                "Файл групп организаций не является корректным JSON (строка {}, столбец {})",
+                error.line(),
+                error.column()
             ))
         })?;
-        file.validate()?;
-        Ok(file.normalized())
+        file.validate_header()?;
+        file.groups = validate_org_groups(file.groups)?;
+        Ok(file)
     }
 
-    /// Format check: marker, version, group integrity.
-    pub fn validate(&self) -> Result<(), AppError> {
+    fn validate_header(&self) -> Result<(), AppError> {
         if self.format != SHARE_FORMAT {
-            return Err(AppError::Validation(format!(
-                "Это не файл групп организаций KMAruda PhoneBook (неизвестный формат «{}»)",
-                self.format
-            )));
+            return Err(AppError::Validation(
+                "Это не файл групп организаций KMAruda PhoneBook".into(),
+            ));
         }
-        if self.version > SHARE_VERSION {
+        if self.version != SHARE_VERSION {
             return Err(AppError::Validation(format!(
-                "Файл групп организаций создан более новой версией приложения (версия формата {} > {})",
-                self.version, SHARE_VERSION
+                "Неподдерживаемая версия формата файла групп организаций ({})",
+                self.version
             )));
-        }
-        let mut ids: HashSet<&str> = HashSet::new();
-        let mut names: HashSet<String> = HashSet::new();
-        for group in &self.groups {
-            if group.id.trim().is_empty() || group.name.trim().is_empty() {
-                return Err(AppError::Validation(
-                    "В файле групп организаций есть группа без названия или идентификатора".into(),
-                ));
-            }
-            if group.id.chars().any(|c| c.is_control()) {
-                return Err(AppError::Validation(format!(
-                    "Идентификатор группы содержит управляющие символы: «{}»",
-                    group.id
-                )));
-            }
-            if group.name.chars().any(|c| c.is_control()) {
-                return Err(AppError::Validation(format!(
-                    "Название группы содержит управляющие символы: «{}»",
-                    group.name
-                )));
-            }
-            if !ids.insert(group.id.as_str()) {
-                return Err(AppError::Validation(format!(
-                    "В файле групп организаций дублируется идентификатор группы «{}»",
-                    group.name
-                )));
-            }
-            if !names.insert(group.name.trim().to_lowercase()) {
-                return Err(AppError::Validation(format!(
-                    "В файле групп организаций дублируется название «{}»",
-                    group.name
-                )));
-            }
         }
         Ok(())
     }
 
     /// Normalized form: whitespace trimmed, empty organizations removed,
     /// organization duplicates within the group are collapsed.
-    pub fn normalized(&self) -> Self {
-        let mut clone = self.clone();
-        for group in &mut clone.groups {
+    fn normalized(mut self) -> Self {
+        for group in &mut self.groups {
             group.name = group.name.trim().to_string();
             let mut seen: HashSet<String> = HashSet::new();
             group.orgs = group
@@ -165,44 +133,18 @@ impl OrgGroupsShareFile {
                 .filter(|org| seen.insert(org.clone()))
                 .collect();
         }
-        clone
+        self
     }
 
     /// Pretty JSON for writing to the exchange file.
     pub fn render(&self) -> Result<String, AppError> {
         serde_json::to_string_pretty(self)
-            .map_err(|e| AppError::Internal(format!("сериализация групп: {e}")))
+            .map_err(|_| AppError::Internal("не удалось сериализовать группы организаций".into()))
     }
 }
 
-/// Configuration exchange file format marker.
-pub const CONFIG_SHARE_FORMAT: &str = "kmaruda-phonebook/config";
-/// Current version of the configuration exchange file format.
-pub const CONFIG_SHARE_VERSION: u32 = 1;
 /// File name suggested when exporting configuration.
 pub const CONFIG_SHARE_FILE_NAME: &str = "kmaruda-config.json";
-
-/// Configuration exchange file: full transfer of settings to another PC
-/// (appearance, AD connections without secrets, groups, external phone file).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigShareFile {
-    /// Format marker ([`CONFIG_SHARE_FORMAT`]).
-    pub format: String,
-    /// Format version ([`CONFIG_SHARE_VERSION`]).
-    pub version: u32,
-    /// Export moment (unix seconds): a reference field for the recipient.
-    #[serde(default)]
-    pub exported_at: Option<i64>,
-    /// Rollout profile name (optional; for embedded builds).
-    #[serde(default)]
-    pub profile: Option<String>,
-    /// Rollout profile revision (optional; for diagnostics).
-    #[serde(default)]
-    pub revision: Option<u32>,
-    /// Source machine configuration.
-    pub config: AppConfig,
-}
 
 impl ConfigShareFile {
     /// Build an exchange file from the current configuration.
@@ -224,48 +166,18 @@ impl ConfigShareFile {
     /// Parse and validate the exchange file contents: foreign JSON and files
     /// future versions are rejected before applying settings.
     pub fn parse(content: &str) -> Result<AppConfig, AppError> {
-        if content.len() > MAX_EXCHANGE_BYTES {
-            return Err(AppError::Config(format!(
-                "Файл конфигурации слишком большой ({} байт, максимум {} байт)",
-                content.len(),
-                MAX_EXCHANGE_BYTES
-            )));
-        }
-
-        let file: Self = serde_json::from_str(content).map_err(|e| {
-            AppError::Config(format!(
-                "Файл конфигурации не является корректным JSON: {e}"
-            ))
-        })?;
-        if file.format != CONFIG_SHARE_FORMAT {
-            return Err(AppError::Config(format!(
-                "Это не файл конфигурации KMAruda PhoneBook (неизвестный формат «{}»)",
-                file.format
-            )));
-        }
-        if file.version > CONFIG_SHARE_VERSION {
-            return Err(AppError::Config(format!(
-                "Файл конфигурации создан более новой версией приложения (версия формата {} > {})",
-                file.version, CONFIG_SHARE_VERSION
-            )));
-        }
-        let mut config = file.config;
-
-        // Imported configs must not silently enable insecure TLS or automatic
-        // external-file reads; the user can enable them manually.
-        for org in &mut config.ldap_configs {
-            org.has_password = false;
-            org.allow_invalid_tls = false;
-        }
-        config.external_phonebook_enabled = false;
-
-        Ok(config)
+        parse_config_share(content)
+            .map(|file| file.config)
+            .map_err(|error| match error {
+                ExchangeConfigError::Groups(_) => AppError::Validation(error.to_string()),
+                _ => AppError::Config(error.to_string()),
+            })
     }
 
     /// Pretty JSON for writing to the exchange file.
     pub fn render(&self) -> Result<String, AppError> {
         serde_json::to_string_pretty(self)
-            .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))
+            .map_err(|_| AppError::Internal("не удалось сериализовать конфигурацию".into()))
     }
 }
 
@@ -279,6 +191,184 @@ mod tests {
             name: name.into(),
             orgs: orgs.iter().map(|org| org.to_string()).collect(),
         }
+    }
+
+    const PRIVATE_MARKER: &str = "synthetic-private-exchange-marker";
+
+    fn group_files(groups: &[OrgGroup]) -> (String, String) {
+        (
+            serde_json::json!({
+                "format": SHARE_FORMAT, "version": SHARE_VERSION, "groups": groups,
+            })
+            .to_string(),
+            serde_json::json!({
+                "format": CONFIG_SHARE_FORMAT, "version": CONFIG_SHARE_VERSION,
+                "config": { "orgGroups": groups },
+            })
+            .to_string(),
+        )
+    }
+
+    fn assert_redacted(error: AppError) {
+        assert!(!error.to_string().contains(PRIVATE_MARKER));
+        let payload = serde_json::to_string(&error).expect("IPC error");
+        assert!(
+            !payload.contains(PRIVATE_MARKER),
+            "input text leaked through IPC error"
+        );
+    }
+
+    #[test]
+    fn native_import_rejects_duplicate_groups_through_full_config() {
+        let groups = vec![group("same", "First", &[]), group("same", "Second", &[])];
+        let (direct, config) = group_files(&groups);
+        assert!(OrgGroupsShareFile::parse(&direct).is_err());
+        assert!(ConfigShareFile::parse(&config).is_err());
+        assert!(OrgGroupsShareFile::parse(&config).is_err());
+    }
+
+    #[test]
+    fn native_import_rejects_noncanonical_duplicate_ids_and_names() {
+        for groups in [
+            vec![group("g1", "First", &[]), group(" G1 ", "Second", &[])],
+            vec![
+                group("g1", "Ops East", &[]),
+                group("g2", " ops   EAST ", &[]),
+            ],
+        ] {
+            let (direct, config) = group_files(&groups);
+            assert!(OrgGroupsShareFile::parse(&direct).is_err());
+            assert!(ConfigShareFile::parse(&config).is_err());
+            assert!(OrgGroupsShareFile::parse(&config).is_err());
+        }
+    }
+
+    #[test]
+    fn native_import_roundtrips_more_than_1000_valid_groups() {
+        let groups: Vec<_> = (0..1001)
+            .map(|i| group(&format!("g{i}"), &format!("Group {i}"), &[]))
+            .collect();
+        let mut merged = validate_org_groups(groups[..500].to_vec()).expect("first batch");
+        merged.extend(validate_org_groups(groups[500..].to_vec()).expect("second batch"));
+        let merged = validate_org_groups(merged).expect("merged configuration");
+        let config = AppConfig {
+            org_groups: merged.clone(),
+            ..Default::default()
+        };
+        assert!(
+            serde_json::to_vec_pretty(&config)
+                .expect("persistable JSON")
+                .len()
+                < 1024 * 1024
+        );
+        let direct = OrgGroupsShareFile::new(merged.clone(), None)
+            .render()
+            .expect("group export");
+        let full = ConfigShareFile::new(config)
+            .render()
+            .expect("config export");
+        assert_eq!(
+            OrgGroupsShareFile::parse(&direct).expect("direct").groups,
+            groups
+        );
+        assert_eq!(
+            ConfigShareFile::parse(&full).expect("full").org_groups,
+            groups
+        );
+        assert_eq!(
+            OrgGroupsShareFile::parse(&full).expect("projection").groups,
+            groups
+        );
+        assert_eq!(
+            parse_config_share(&full)
+                .expect("managed")
+                .config
+                .org_groups,
+            groups
+        );
+    }
+
+    #[test]
+    fn native_import_redacts_serde_type_errors() {
+        let direct = serde_json::json!({
+            "format": SHARE_FORMAT, "version": PRIVATE_MARKER, "groups": [],
+        })
+        .to_string();
+        let config = serde_json::json!({
+            "format": CONFIG_SHARE_FORMAT, "version": PRIVATE_MARKER, "config": {},
+        })
+        .to_string();
+        assert_redacted(OrgGroupsShareFile::parse(&direct).expect_err("wrong version type"));
+        assert_redacted(ConfigShareFile::parse(&config).expect_err("wrong version type"));
+        assert_redacted(OrgGroupsShareFile::parse(&config).expect_err("wrong version type"));
+    }
+
+    #[test]
+    fn native_import_redacts_foreign_format_markers() {
+        let direct = serde_json::json!({
+            "format": PRIVATE_MARKER, "version": SHARE_VERSION, "groups": [],
+        })
+        .to_string();
+        let config = serde_json::json!({
+            "format": PRIVATE_MARKER, "version": CONFIG_SHARE_VERSION, "config": {},
+        })
+        .to_string();
+        assert_redacted(OrgGroupsShareFile::parse(&direct).expect_err("foreign format"));
+        assert_redacted(ConfigShareFile::parse(&config).expect_err("foreign format"));
+    }
+
+    #[test]
+    fn native_import_redacts_invalid_names_and_ids_in_every_route() {
+        for groups in [
+            vec![group(" ", PRIVATE_MARKER, &[])],
+            vec![group(PRIVATE_MARKER, " ", &[])],
+            vec![group("g1", "Name", &[]), group("g1", PRIVATE_MARKER, &[])],
+            vec![
+                group("g1", PRIVATE_MARKER, &[]),
+                group("g2", PRIVATE_MARKER, &[]),
+            ],
+        ] {
+            let (direct, config) = group_files(&groups);
+            assert_redacted(OrgGroupsShareFile::parse(&direct).expect_err("invalid group"));
+            assert_redacted(ConfigShareFile::parse(&config).expect_err("invalid group"));
+            assert_redacted(OrgGroupsShareFile::parse(&config).expect_err("invalid group"));
+        }
+    }
+
+    #[test]
+    fn native_import_rejects_nonexistent_format_version_zero() {
+        let direct = serde_json::json!({
+            "format": SHARE_FORMAT, "version": 0, "groups": [],
+        })
+        .to_string();
+        let config = serde_json::json!({
+            "format": CONFIG_SHARE_FORMAT, "version": 0, "config": {},
+        })
+        .to_string();
+        assert!(OrgGroupsShareFile::parse(&direct).is_err());
+        assert!(ConfigShareFile::parse(&config).is_err());
+        assert!(OrgGroupsShareFile::parse(&config).is_err());
+    }
+
+    #[test]
+    fn native_import_normalizes_groups_consistently_with_config_save() {
+        let groups = vec![group(" g1 ", " Ops   East ", &[" A  B ", "", "a b", "C"])];
+        let expected = vec![group("g1", "Ops East", &["A B", "C"])];
+        let (direct, config) = group_files(&groups);
+        assert_eq!(
+            OrgGroupsShareFile::parse(&direct).expect("direct").groups,
+            expected
+        );
+        assert_eq!(
+            ConfigShareFile::parse(&config).expect("full").org_groups,
+            expected
+        );
+        assert_eq!(
+            OrgGroupsShareFile::parse(&config)
+                .expect("projected")
+                .groups,
+            expected
+        );
     }
 
     #[test]
@@ -406,15 +496,64 @@ mod tests {
         assert!(matches!(err2, AppError::Config(_)));
     }
     #[test]
-    fn org_groups_rejects_control_characters() {
-        let ctrl_id = r#"{"format":"kmaruda-phonebook/org-groups","version":1,
-            "groups":[{"id":"a\u0001b","name":"X","orgs":[]}]}"#;
-        let err = OrgGroupsShareFile::parse(ctrl_id).expect_err("control in id");
-        assert!(matches!(err, AppError::Validation(_)));
+    fn native_import_preserves_legacy_groups_accepted_by_store() {
+        let groups = vec![group("a\u{0001}b", "X\u{0007}", &["A"])];
+        let canonical = validate_org_groups(groups).expect("historical store contract");
+        let direct = OrgGroupsShareFile::new(canonical.clone(), None)
+            .render()
+            .expect("group export");
+        let full = ConfigShareFile::new(AppConfig {
+            org_groups: canonical.clone(),
+            ..Default::default()
+        })
+        .render()
+        .expect("config export");
+        assert_eq!(
+            OrgGroupsShareFile::parse(&direct).expect("direct").groups,
+            canonical
+        );
+        assert_eq!(
+            ConfigShareFile::parse(&full).expect("full").org_groups,
+            canonical
+        );
+        assert_eq!(
+            OrgGroupsShareFile::parse(&full).expect("projection").groups,
+            canonical
+        );
+        assert_eq!(
+            parse_config_share(&full)
+                .expect("managed")
+                .config
+                .org_groups,
+            canonical
+        );
+    }
 
-        let ctrl_name = r#"{"format":"kmaruda-phonebook/org-groups","version":1,
-            "groups":[{"id":"a","name":"X\u0007","orgs":[]}]}"#;
-        let err2 = OrgGroupsShareFile::parse(ctrl_name).expect_err("control in name");
-        assert!(matches!(err2, AppError::Validation(_)));
+    #[test]
+    fn native_import_managed_admission_matches_runtime_and_redacts_metadata() {
+        let valid = serde_json::json!({
+            "format": CONFIG_SHARE_FORMAT, "version": CONFIG_SHARE_VERSION,
+            "profile": "Synthetic", "revision": 7,
+            "config": { "orgGroups": [group("g1", " Ops  East ", &[" A ", "a"])] },
+        })
+        .to_string();
+        let managed = parse_config_share(&valid).expect("managed");
+        assert_eq!(managed.profile.as_deref(), Some("Synthetic"));
+        assert_eq!(managed.revision, Some(7));
+        assert_eq!(
+            managed.config.org_groups,
+            ConfigShareFile::parse(&valid).expect("runtime").org_groups
+        );
+        for invalid in [
+            serde_json::json!({"format": CONFIG_SHARE_FORMAT, "version": 1, "revision": PRIVATE_MARKER, "config": {}}).to_string(),
+            serde_json::json!({"format": CONFIG_SHARE_FORMAT, "version": 0, "config": {}}).to_string(),
+            serde_json::json!({"format": PRIVATE_MARKER, "version": 1, "config": {}}).to_string(),
+            group_files(&[group("x", PRIVATE_MARKER, &[]), group(" X ", "Other", &[])]).1,
+            "{".to_string(),
+        ] {
+            let error = parse_config_share(&invalid).expect_err("managed rejection");
+            assert!(!error.to_string().contains(PRIVATE_MARKER));
+            assert_redacted(ConfigShareFile::parse(&invalid).expect_err("runtime rejection"));
+        }
     }
 }
