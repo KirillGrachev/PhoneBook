@@ -113,7 +113,7 @@ jobs:
               -o Dpkg::Options::=--force-confold \
               libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev \
               libayatana-appindicator3-dev librsvg2-dev libssl-dev \
-              libkeyutils-dev pkg-config build-essential; then
+              libkeyutils-dev pkg-config build-essential dbus-daemon; then
               installed=1
               break
             fi
@@ -135,6 +135,9 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Cargo tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Native single-instance D-Bus lifecycle (isolated session)
+        timeout-minutes: 10
+        run: dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml -p tauri-plugin-single-instance --locked --test dbus_errors --test instance_lock -- --ignored --test-threads=1
       - name: Cargo tests (embedded profile)
         env:
           KMPB_EMBED_CONFIG: ${{ github.workspace }}/src-tauri/tests/fixtures/embedded-config.json
@@ -175,6 +178,9 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Cargo tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Native single-instance lifecycle (Windows)
+        timeout-minutes: 10
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p tauri-plugin-single-instance --locked --test instance_lock -- --test-threads=1
       - name: Cargo tests (embedded profile)
         env:
           KMPB_EMBED_CONFIG: ${{ github.workspace }}/src-tauri/tests/fixtures/embedded-config.json

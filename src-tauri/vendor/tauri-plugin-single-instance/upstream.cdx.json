@@ -1,0 +1,19 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "tauri-plugin-single-instance",
+      "version": "2.5.5",
+      "purl": "pkg:cargo/tauri-plugin-single-instance@2.5.5",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+        }
+      ]
+    }
+  ]
+}
