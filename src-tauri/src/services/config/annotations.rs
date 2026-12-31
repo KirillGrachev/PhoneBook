@@ -51,7 +51,7 @@ mod owner_hex {
         }
         let nibble = |byte: u8| HEX.iter().position(|v| *v == byte).map(|v| v as u8);
         let mut value = [0; 32];
-        for (out, pair) in value.iter_mut().zip(bytes.chunks_exact(2)) {
+        for (out, pair) in value.iter_mut().zip(bytes.as_chunks::<2>().0) {
             let high = nibble(pair[0]).ok_or_else(|| D::Error::custom("invalid owner"))?;
             let low = nibble(pair[1]).ok_or_else(|| D::Error::custom("invalid owner"))?;
             *out = high << 4 | low;
@@ -377,6 +377,23 @@ fn unavailable() -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_hex_requires_exact_canonical_lowercase_pairs() {
+        let owner = AnnotationOwner([0xab; 32]);
+        let canonical = serde_json::to_string(&owner).unwrap();
+        assert_eq!(canonical, format!("\"{}\"", "ab".repeat(32)));
+        assert!(serde_json::from_str::<AnnotationOwner>(&canonical).unwrap() == owner);
+        for invalid in [
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "AB".repeat(32),
+            "ax".repeat(32),
+        ] {
+            let json = serde_json::to_string(&invalid).unwrap();
+            assert!(serde_json::from_str::<AnnotationOwner>(&json).is_err());
+        }
+    }
+
     fn directory() -> std::path::PathBuf {
         let mut random = [0; 16];
         getrandom(&mut random).unwrap();
