@@ -51,6 +51,12 @@ impl AppState {
 
     pub fn init(config_dir: PathBuf) -> Result<Self, AppError> {
         let db = Db::open(&config_dir.join("phonebook.db"))?;
+        if crate::services::config::ConfigStore::initialize_directory_ownership(&config_dir, &db)
+            .is_err()
+        {
+            // Keep the application available, but never trust hidden rows.
+            warn!("Directory ownership could not be established");
+        }
         Ok(Self {
             config_dir,
             db,
@@ -271,6 +277,8 @@ fn ensure_protected_migration_no_conflict(old: &Path, new: &Path) -> std::io::Re
         ("config.key", None),
         ("phonebook.db", Some(b"KMPBENC1")),
         ("config.json", Some(b"KMPBCFG1")),
+        ("contact-annotations.bin", None),
+        ("directory-owners.bin", None),
     ] {
         let source = old.join(name);
         let destination = new.join(name);
@@ -470,6 +478,26 @@ mod tests {
         assert!(old.join("phonebook.db").exists());
         assert!(!new.join("phonebook.db").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn private_sidecar_migration_conflicts_preserve_both_directories() {
+        for name in ["directory-owners.bin", "contact-annotations.bin"] {
+            let root = temp_dir("sidecar-migration");
+            let old = root.join(LEGACY_DATA_DIR);
+            let new = root.join("KMAruda PhoneBook");
+            fs::create_dir_all(&old).unwrap();
+            fs::create_dir_all(&new).unwrap();
+            fs::write(old.join(name), b"same-size-a").unwrap();
+            fs::write(new.join(name), b"same-size-b").unwrap();
+            assert!(migrate_legacy_dir(&old, &new).is_err());
+            assert_eq!(fs::read(old.join(name)).unwrap(), b"same-size-a");
+            assert_eq!(fs::read(new.join(name)).unwrap(), b"same-size-b");
+            fs::write(new.join(name), b"same-size-a").unwrap();
+            assert!(migrate_legacy_dir(&old, &new).unwrap());
+            assert_eq!(fs::read(new.join(name)).unwrap(), b"same-size-a");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

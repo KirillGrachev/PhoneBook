@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Monitor, Plus } from '@/components/icons';
 import { toast } from 'sonner';
 import { useTranslation } from 'react-i18next';
@@ -10,6 +10,7 @@ import { devLog } from '@/lib/devlog';
 import type { DuplicatesPreviewDto, LdapOrgConfigDto } from '@/api/contracts';
 import { Switch } from '@/components/ui/Switch';
 import { useSyncStatus } from '@/hooks/useSyncStatus';
+import { currentDirectorySnapshot, guardDirectoryResult, useDirectoryVisibility } from '@/api/directoryVisibility';
 import { translateBackendError } from '@/lib/errors';
 import { personNameForLanguage } from '@/lib/transliteration';
 import { useAppStore } from '@/store/useAppStore';
@@ -57,13 +58,18 @@ export function SettingsAdView() {
   const setLdapOperationTimeoutSecs = useAppStore((state) => state.setLdapOperationTimeoutSecs);
 
   const { running: syncRunning, organizations: syncStates } = useSyncStatus();
+  const visibility = useDirectoryVisibility();
 
   /** Entered (not yet saved) passwords: organization → password. */
   const [passwordDrafts, setPasswordDrafts] = useState<Record<string, string>>({});
   const [testingOrg, setTestingOrg] = useState<number | null>(null);
   const [removingOrg, setRemovingOrg] = useState<number | null>(null);
   const [dupBusy, setDupBusy] = useState<'preview' | 'apply' | null>(null);
-  const [dupPreview, setDupPreview] = useState<DuplicatesPreviewDto | null>(null);
+  const [dupPreview, setDupPreview] = useState<{ value: DuplicatesPreviewDto; generation: number } | null>(null);
+
+  useEffect(() => {
+    setDupPreview(null);
+  }, [visibility.generation]);
 
   const desktop = isTauri();
 
@@ -195,12 +201,12 @@ export function SettingsAdView() {
     }
     setDupBusy('preview');
     try {
-      const preview = await contactsApi.previewDuplicates();
+      const preview = await guardDirectoryResult(contactsApi.previewDuplicates, visibility);
       devLog('dedup', { groups: preview.groups, removable: preview.removable });
       if (preview.groups === 0) {
         toast.success(t('settings.ad.duplicatesNone'), { id: 'dedup-result' });
       } else {
-        setDupPreview(preview);
+        setDupPreview({ value: preview, generation: visibility.generation });
       }
     } catch (error) {
       toast.error(translateBackendError(error, t), { id: 'dedup-error' });
@@ -211,12 +217,19 @@ export function SettingsAdView() {
 
   /** Duplicate cleanup with invalidation of directory results. */
   const handleDuplicatesApply = async () => {
-    if (dupBusy !== null) {
+    if (
+      dupBusy !== null ||
+      !dupPreview ||
+      visibility.epoch === null ||
+      dupPreview.generation !== visibility.generation ||
+      !currentDirectorySnapshot(visibility)
+    ) {
       return;
     }
     setDupBusy('apply');
     try {
-      const removed = await contactsApi.deduplicate();
+      const removed = await contactsApi.deduplicate(visibility.epoch);
+      if (!currentDirectorySnapshot(visibility)) return;
       devLog('dedup', { removed });
       toast.success(t('settings.ad.duplicatesDone', { count: removed }), { id: 'dedup-result' });
       setDupPreview(null);
@@ -308,9 +321,11 @@ export function SettingsAdView() {
             />
 
             <SettingsAdDuplicates
-              testMode={testMode}
+              testMode={testMode || !visibility.available}
               busy={dupBusy}
-              preview={dupPreview}
+              preview={
+                visibility.available && dupPreview?.generation === visibility.generation ? dupPreview.value : null
+              }
               onCheck={() => void handleDuplicatesCheck()}
               onApply={() => void handleDuplicatesApply()}
               onClose={() => setDupPreview(null)}

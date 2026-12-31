@@ -100,7 +100,14 @@
     "open": "Odpri stike",
     "quit": "Izhod"
   },
+  "annotations": {
+    "legacyNotice": "Prejšnji priljubljeni stiki in lokalno vnesena polja ostajajo šifrirano shranjeni. Znova jih dodajte v trenutni imenik.",
+    "unavailable": "Lokalni podatki stikov niso na voljo. Polja imenika so še vedno na voljo.",
+    "saveFailed": "Shranjevanja lokalne spremembe ni bilo mogoče potrditi.",
+    "retry": "Poskusi znova"
+  },
   "sync": {
+    "verificationRequired": "Dostop do imenika je treba znova preveriti.",
     "running": "Sinhronizacija z AD…",
     "progress": "Pridobljeni zapisi: {{count}}",
     "firstRun": "Prva sinhronizacija z Active Directoryjem",

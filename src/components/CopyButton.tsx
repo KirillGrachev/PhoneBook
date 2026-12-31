@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
+import { currentDirectorySnapshot, useDirectoryVisibility } from '@/api/directoryVisibility';
+import { useAppStore } from '@/store/useAppStore';
 
 import { devLog } from '@/lib/devlog';
 import { cn } from '@/lib/utils';
 
 interface CopyButtonProps {
   text: string;
+  /** Settings-only non-directory values can be copied without directory verification. */
+  requiresDirectory?: boolean;
   className?: string;
   iconClassName?: string;
   variant?: 'light' | 'dark' | 'ghost';
@@ -15,8 +19,17 @@ interface CopyButtonProps {
 const COPIED_RESET_MS = 2000;
 
 /** A copy button with a confirmation checkmark and correct timer cleanup. */
-export function CopyButton({ text, className, iconClassName, variant = 'light' }: CopyButtonProps) {
+export function CopyButton({
+  text,
+  className,
+  iconClassName,
+  variant = 'light',
+  requiresDirectory = true,
+}: CopyButtonProps) {
   const { t } = useTranslation();
+  const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
+  const mountedVisibility = useRef(visibility).current;
   const [copied, setCopied] = useState(false);
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -32,6 +45,7 @@ export function CopyButton({ text, className, iconClassName, variant = 'light' }
   const handleCopy = useCallback(
     async (event: React.MouseEvent) => {
       event.stopPropagation();
+      if (requiresDirectory && !testMode && !currentDirectorySnapshot(mountedVisibility)) return;
       try {
         await navigator.clipboard.writeText(text);
         devLog('copy', { length: text.length });
@@ -44,7 +58,7 @@ export function CopyButton({ text, className, iconClassName, variant = 'light' }
         console.error('[copy] clipboard unavailable', error);
       }
     },
-    [text],
+    [text, testMode, mountedVisibility, requiresDirectory],
   );
 
   const baseClasses =

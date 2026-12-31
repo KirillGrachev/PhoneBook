@@ -76,8 +76,9 @@ Do not commit a production profile to the public repository.
 - AD, Groups, Synchronization, External phone books and configuration transfer
   are **hidden**, not merely disabled; direct links to them return to the
   settings root. Direct IPC edits are still overwritten from the profile.
-- Theme, language, avatars, favorites and animations remain editable and
-  survive a profile update.
+- Theme, language, avatars and animations remain editable and survive a
+  profile update. Favorites and local fields remain available when the same
+  verified directory owner is retained. A changed owner cannot inherit them.
 - `About` shows the normal version block only; profile metadata is shown in the
   Settings banner.
 - On first launch with no cache, the profile has LDAP configured, so the normal

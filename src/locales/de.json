@@ -100,7 +100,14 @@
     "open": "Kontakte öffnen",
     "quit": "Beenden"
   },
+  "annotations": {
+    "legacyNotice": "Frühere Favoriten und lokal eingegebene Felder bleiben verschlüsselt erhalten. Fügen Sie sie für das aktuelle Verzeichnis erneut hinzu.",
+    "unavailable": "Lokale Kontaktdaten sind nicht verfügbar. Verzeichnisfelder bleiben verfügbar.",
+    "saveFailed": "Das Speichern der lokalen Änderung konnte nicht bestätigt werden.",
+    "retry": "Erneut versuchen"
+  },
   "sync": {
+    "verificationRequired": "Der Zugriff auf das Verzeichnis muss erneut bestätigt werden.",
     "running": "Synchronisierung mit AD…",
     "progress": "Abgerufene Datensätze: {{count}}",
     "firstRun": "Erste Active-Directory-Synchronisierung",

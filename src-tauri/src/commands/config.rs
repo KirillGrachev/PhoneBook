@@ -97,6 +97,20 @@ fn temp_name() -> std::io::Result<String> {
     Ok(format!(".tmp_{}.{}", std::process::id(), suffix))
 }
 
+/// Strip quarantined local records at the IPC/export boundary only.
+fn public_config(mut config: AppConfig) -> AppConfig {
+    use zeroize::Zeroize;
+    for id in &mut config.saved_contact_ids {
+        id.zeroize();
+    }
+    config.saved_contact_ids.clear();
+    for (mut key, mut value) in config.email_overrides.drain() {
+        key.zeroize();
+        value.zeroize();
+    }
+    config
+}
+
 /// Configuration loading. Passwords are not returned - only the `hasPassword` flag.
 ///
 /// Disk I/O is moved to the blocking task pool: Tauri v2 synchronous commands
@@ -104,7 +118,7 @@ fn temp_name() -> std::io::Result<String> {
 #[tauri::command]
 pub async fn load_config(state: State<'_, AppState>) -> Result<AppConfig, AppError> {
     let config_dir = state.config_dir.clone();
-    run_blocking(move || ConfigStore::load(&config_dir)).await
+    run_blocking(move || ConfigStore::load(&config_dir).map(public_config)).await
 }
 
 /// Saving configuration (without secrets). Returns the resulting configuration,
@@ -115,7 +129,7 @@ pub async fn save_config(
     config: SaveConfigRequest,
 ) -> Result<AppConfig, AppError> {
     let config_dir = state.config_dir.clone();
-    run_blocking(move || ConfigStore::save(&config_dir, config)).await
+    run_blocking(move || ConfigStore::save(&config_dir, config).map(public_config)).await
 }
 
 /// Bind account secret management: `Some(password)` - save,
@@ -186,12 +200,7 @@ pub async fn refresh_external_phonebook(
     let config_dir = state.config_dir.clone();
     run_blocking(move || {
         let config = ConfigStore::load(&config_dir)?;
-        external::refresh(
-            &db,
-            config.external_phonebook_enabled,
-            &config.external_phonebook_paths,
-            config.external_hide_ad_duplicates,
-        )
+        external::refresh_current(&db, &config_dir, &config)
     })
     .await
 }
@@ -239,7 +248,7 @@ pub async fn export_config_file(
         for org in &mut config.ldap_configs {
             org.has_password = false;
         }
-        let file = ConfigShareFile::new(config);
+        let file = ConfigShareFile::new(public_config(config));
         let dir = share_dir(&app)?;
         let path = dir.join(CONFIG_SHARE_FILE_NAME);
         write_owner_only_atomic(&path, file.render()?.as_bytes())?;
@@ -256,7 +265,7 @@ pub async fn export_config_file(
 #[tauri::command]
 pub async fn parse_config_file(content: String) -> Result<AppConfig, AppError> {
     check_exchange_content_size(&content)?;
-    run_blocking(move || ConfigShareFile::parse(&content)).await
+    run_blocking(move || ConfigShareFile::parse(&content).map(public_config)).await
 }
 
 /// Exchange files folder: "Documents/KMARUDA Phonebook".
@@ -325,6 +334,26 @@ pub async fn test_ldap_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_config_and_exchange_exclude_guid_only_legacy_annotations() {
+        let mut config = AppConfig::default();
+        config.saved_contact_ids.push("legacy-synthetic".into());
+        config
+            .email_overrides
+            .insert("legacy-synthetic".into(), "retained@example.invalid".into());
+        let sanitized = public_config(config.clone());
+        assert!(sanitized.saved_contact_ids.is_empty());
+        assert!(sanitized.email_overrides.is_empty());
+        let exported = ConfigShareFile::new(sanitized).render().unwrap();
+        assert!(!exported.contains("legacy-synthetic"));
+        assert!(!exported.contains("retained@example.invalid"));
+        assert_eq!(config.saved_contact_ids, vec!["legacy-synthetic"]);
+        assert_eq!(
+            config.email_overrides["legacy-synthetic"],
+            "retained@example.invalid"
+        );
+    }
 
     struct TestDir(std::path::PathBuf);
 

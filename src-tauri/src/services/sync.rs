@@ -42,23 +42,34 @@ const FULL_SYNC_INTERVAL: i64 = 24 * 60 * 60;
 #[serde(rename_all = "camelCase", tag = "state")]
 pub enum SyncEvent {
     Started {
+        #[serde(rename = "visibilityEpoch")]
+        visibility_epoch: String,
         organization: String,
     },
     Progress {
+        #[serde(rename = "visibilityEpoch")]
+        visibility_epoch: String,
         organization: String,
         fetched: usize,
     },
     Finished {
+        #[serde(rename = "visibilityEpoch")]
+        visibility_epoch: String,
         organization: String,
         count: usize,
         duration_ms: u64,
     },
     Error {
+        #[serde(rename = "visibilityEpoch")]
+        visibility_epoch: String,
         organization: String,
         code: String,
         message: String,
     },
-    RunFinished,
+    RunFinished {
+        #[serde(rename = "visibilityEpoch")]
+        visibility_epoch: String,
+    },
 }
 
 /// Organization sync state (for the settings UI).
@@ -70,12 +81,14 @@ pub struct OrgSyncState {
     pub last_sync_at: Option<i64>,
     pub last_count: Option<i64>,
     pub last_error: Option<String>,
+    pub verification_required: bool,
 }
 
 /// Aggregate status for the `get_sync_status` command.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
+    pub visibility_epoch: String,
     pub running: bool,
     pub organizations: Vec<OrgSyncState>,
 }
@@ -83,7 +96,7 @@ pub struct SyncStatus {
 #[derive(Default)]
 struct Inner {
     running: AtomicBool,
-    running_orgs: Mutex<Vec<String>>,
+    running_orgs: Mutex<HashMap<String, u64>>,
     /// Last successful batch read of external XML files, keyed by path.
     external_last_refresh: Mutex<HashMap<String, Instant>>,
 }
@@ -117,6 +130,9 @@ impl RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
+        if let Ok(mut running) = self.inner.running_orgs.lock() {
+            running.clear();
+        }
         self.inner.running.store(false, Ordering::SeqCst);
         if let Some(on_finish) = self.on_finish.take() {
             on_finish();
@@ -205,7 +221,13 @@ impl SyncManager {
     async fn run_claimed(&self, app: AppHandle, force: bool, scheduled: bool) {
         let finish_app = app.clone();
         let _guard = RunGuard::new(self.inner.clone(), move || {
-            emit(&finish_app, SyncEvent::RunFinished)
+            let state = finish_app.state::<AppState>();
+            emit(
+                &finish_app,
+                SyncEvent::RunFinished {
+                    visibility_epoch: state.db.directory_visibility().epoch,
+                },
+            )
         });
         if let Err(e) = self.run_inner(&app, force, scheduled).await {
             warn!(error = %e, "сбой прогона синхронизации");
@@ -232,8 +254,10 @@ impl SyncManager {
 
         // The external phone file does not depend on AD connections: we load before
         // organization checks, so the lookup works even without the catalog.
-        spawn_refresh_external(state.db.clone(), config.clone()).await;
-        self.mark_external_refreshed(&config.external_phonebook_paths);
+        if spawn_refresh_external(state.db.clone(), state.config_dir.clone(), config.clone()).await
+        {
+            self.mark_external_refreshed(&config.external_phonebook_paths);
+        }
 
         let orgs: Vec<&SyncConnection> = connections
             .iter()
@@ -245,6 +269,7 @@ impl SyncManager {
                 emit(
                     app,
                     SyncEvent::Error {
+                        visibility_epoch: state.db.directory_visibility().epoch,
                         organization: String::new(),
                         code: AppError::Config(String::new()).code().to_string(),
                         message: "CONFIG_ERROR".into(),
@@ -273,9 +298,13 @@ impl SyncManager {
                 .iter()
                 .find(|meta| meta.organization == org.connection.organization)
                 .and_then(|meta| meta.last_sync_at);
+            let visible = state
+                .db
+                .current_display_owner(&org.connection.organization)?
+                .is_some();
             if !should_sync_organization(
                 scheduled,
-                last_sync,
+                if visible { last_sync } else { None },
                 config.sync_interval_hours,
                 crate::services::db::unix_now(),
             ) {
@@ -295,8 +324,11 @@ impl SyncManager {
         // AD sync may add an employee that was not yet in the cache at
         // the first load of the external file. Reapply the files,
         // to cut off newly appeared Yealink + AD duplicates by full name and contacts.
-        if config.external_phonebook_enabled && !config.external_phonebook_paths.is_empty() {
-            spawn_refresh_external(state.db.clone(), config.clone()).await;
+        if config.external_phonebook_enabled
+            && !config.external_phonebook_paths.is_empty()
+            && spawn_refresh_external(state.db.clone(), state.config_dir.clone(), config.clone())
+                .await
+        {
             self.mark_external_refreshed(&config.external_phonebook_paths);
         }
 
@@ -324,71 +356,93 @@ impl SyncManager {
         let db = &state.db;
         let org = &snapshot.connection;
         let name = org.organization.clone();
+        let started = Instant::now();
+
+        // Local credential and ownership capture is config-ordered, blocking
+        // work. The exact secret is moved to the LDAP operation, never SQL.
+        let saved = snapshot.clone();
+        let config_dir = state.config_dir.clone();
+        let prepare_db = db.clone();
+        let mut attempt = match tokio::task::spawn_blocking(move || {
+            ConfigStore::prepare_display_attempt(&config_dir, &prepare_db, &saved)
+        })
+        .await
+        {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                report_failure(app, state, snapshot, &error).await;
+                return;
+            }
+            Err(_) => {
+                report_failure(
+                    app,
+                    state,
+                    snapshot,
+                    &AppError::Internal("Could not establish LDAP authentication".into()),
+                )
+                .await;
+                return;
+            }
+        };
+        let epoch = attempt.visibility_epoch;
+        if db.check_visibility_epoch(epoch).is_err() {
+            return;
+        }
         emit(
             app,
             SyncEvent::Started {
                 organization: name.clone(),
+                visibility_epoch: epoch.to_string(),
             },
         );
-        self.set_org_running(&name, true);
-        let started = Instant::now();
+        self.set_org_running(&name, Some(epoch));
 
-        // Legacy last_usn is never consumed. Resolve the persisted v2 state
-        // before binding, then select mode against the actual controller
-        // inside each LDAP attempt (including retries).
         let db_meta = db.clone();
         let meta_name = name.clone();
+        let visible = attempt.visible_owner;
+        let reusable = attempt.reusable_auth;
         let meta_result = tokio::task::spawn_blocking(move || {
             let meta = db_meta
                 .sync_meta()?
                 .into_iter()
                 .find(|meta| meta.organization == meta_name);
-            let prior = db_meta.directory_cursor(&meta_name)?;
+            let prior = if visible && reusable {
+                db_meta.directory_cursor(&meta_name)?
+            } else {
+                None
+            };
             Ok::<_, AppError>((meta, prior))
         })
         .await;
         let (meta, prior) = match meta_result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
+                drop(attempt.password.take());
                 report_failure(app, state, snapshot, &error).await;
-                self.set_org_running(&name, false);
+                self.set_org_running(&name, None);
                 return;
             }
             Err(_) => {
-                let error = AppError::Internal("Could not read LDAP cursor metadata".into());
-                report_failure(app, state, snapshot, &error).await;
-                self.set_org_running(&name, false);
+                drop(attempt.password.take());
+                report_failure(
+                    app,
+                    state,
+                    snapshot,
+                    &AppError::Internal("Could not read LDAP cursor metadata".into()),
+                )
+                .await;
+                self.set_org_running(&name, None);
                 return;
             }
         };
         let needs_full = full_selection_due(
-            force,
-            meta.and_then(|meta| meta.last_full_sync_at),
+            force || !visible || !reusable,
+            meta.and_then(|m| m.last_full_sync_at),
             crate::services::db::unix_now(),
         );
 
-        // Own the password only while LDAP fetch/retry is active.
+        let password = attempt.password.take();
         let fetched = {
-            let saved_connection = snapshot.clone();
-            let config_dir = state.config_dir.clone();
-            let password = match tokio::task::spawn_blocking(move || {
-                ConfigStore::password_for_sync_connection(&config_dir, &saved_connection)
-            })
-            .await
-            {
-                Ok(Ok(password)) => password,
-                Ok(Err(error)) => {
-                    report_failure(app, state, snapshot, &error).await;
-                    self.set_org_running(&name, false);
-                    return;
-                }
-                Err(error) => {
-                    let error = AppError::Internal(format!("keyring: {error}"));
-                    report_failure(app, state, snapshot, &error).await;
-                    self.set_org_running(&name, false);
-                    return;
-                }
-            };
             let credentials = DirectoryCredentials {
                 ldap_url: org.ldap_url.as_str(),
                 base_dn: org.base_dn.as_str(),
@@ -400,42 +454,62 @@ impl SyncManager {
                 connect_timeout_secs: u64::from(connect_timeout_secs),
                 operation_timeout_secs: u64::from(operation_timeout_secs),
             };
-
-            // A transient DC reset should not discard the whole organization:
-            // retry the complete fetch with a short exponential backoff. The
-            // cache is only written after a successful fetch, so an interrupted
-            // attempt cannot leave partial rows.
-            let mut attempt = 0u32;
+            let mut retries = 0u32;
             loop {
                 let progress_app = app.clone();
                 let progress_org = name.clone();
+                let progress_db = db.clone();
+                let principal_db = db.clone();
+                let principal_dir = state.config_dir.clone();
+                let principal_snapshot = snapshot.clone();
                 let result = ldap::fetch_users(
                     credentials.clone(),
                     snapshot.cursor_owner,
                     prior.as_ref(),
                     needs_full,
+                    attempt.expected_principal,
+                    reusable,
+                    move |principal| {
+                        let db = principal_db.clone();
+                        let dir = principal_dir.clone();
+                        let requested = principal_snapshot.clone();
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                ConfigStore::observe_display_principal(
+                                    &dir, &db, &requested, principal,
+                                )
+                            })
+                            .await
+                            .map_err(|_| {
+                                AppError::Internal("Could not verify LDAP display identity".into())
+                            })?
+                        }
+                    },
                     move |count| {
-                        emit(
-                            &progress_app,
-                            SyncEvent::Progress {
-                                organization: progress_org.clone(),
-                                fetched: count,
-                            },
-                        );
+                        // Do not expose counts before ownership is established,
+                        // or after an owner/config change invalidated this run.
+                        if visible && progress_db.check_visibility_epoch(epoch).is_ok() {
+                            emit(
+                                &progress_app,
+                                SyncEvent::Progress {
+                                    organization: progress_org.clone(),
+                                    fetched: count,
+                                    visibility_epoch: epoch.to_string(),
+                                },
+                            );
+                        }
                     },
                 )
                 .await;
-
                 match result {
-                    Err(error) if attempt < 2 && is_transient_ldap_error(&error) => {
-                        attempt += 1;
-                        let delay = Duration::from_millis(500 * 2u64.pow(attempt));
+                    Err(error) if retries < 2 && is_transient_ldap_error(&error) => {
+                        retries += 1;
+                        let delay = Duration::from_millis(500 * 2u64.pow(retries));
                         warn!(
-                            organization = %name,
-                            attempt,
+                            attempt = retries,
                             delay_ms = delay.as_millis() as u64,
-                            error = %error,
-                            "временная ошибка LDAP — повторяю выборку"
+                            code = error.code(),
+                            "Retrying LDAP selection"
                         );
                         tokio::time::sleep(delay).await;
                     }
@@ -443,104 +517,131 @@ impl SyncManager {
                 }
             }
         };
+        drop(password);
 
         match fetched {
             Ok(fetched) => {
                 let user_records = records::build_records(fetched.users);
                 let selection = fetched.selection;
                 let db_write = db.clone();
-                let write_name = name.clone();
                 let config_dir = state.config_dir.clone();
-                let saved_connection = snapshot.clone();
+                let requested = snapshot.clone();
                 let finish_app = app.clone();
                 let write_result = tokio::task::spawn_blocking(move || {
-                    ConfigStore::with_current_sync_connection(
+                    let result = ConfigStore::commit_display_attempt(
                         &config_dir,
-                        &saved_connection,
-                        || {
-                            let count = db_write.apply_directory_selection_deferred(&write_name, &user_records, &selection)?;
-                            info!(organization = %write_name, count, "синхронизация организации завершена");
-                            emit(
-                                &finish_app,
-                                SyncEvent::Finished {
-                                    organization: write_name.clone(),
-                                    count,
-                                    duration_ms: started.elapsed().as_millis() as u64,
-                                },
-                            );
-                            Ok(count)
-                        },
-                    )
+                        &db_write,
+                        &requested,
+                        &attempt,
+                        fetched.display_principal,
+                        fetched.durable_context,
+                        &user_records,
+                        &selection,
+                    )?;
+                    if let Some((count, committed_epoch)) = result {
+                        // A separate short config-ordered check prevents an
+                        // already superseded result/event escaping after SQL.
+                        let _ = ConfigStore::with_current_sync_connection(
+                            &config_dir,
+                            &requested,
+                            || {
+                                db_write.check_visibility_epoch(committed_epoch)?;
+                                emit(
+                                    &finish_app,
+                                    SyncEvent::Finished {
+                                        organization: requested.connection.organization.clone(),
+                                        count,
+                                        duration_ms: started.elapsed().as_millis() as u64,
+                                        visibility_epoch: committed_epoch.to_string(),
+                                    },
+                                );
+                                Ok(())
+                            },
+                        );
+                    }
+                    Ok::<_, AppError>(result)
                 })
                 .await;
                 match write_result {
                     Ok(Ok(Some(_))) => {}
                     Ok(Ok(None)) => info!("Discarded sync result for changed configuration"),
-                    Ok(Err(e)) => report_failure(app, state, snapshot, &e).await,
-                    Err(e) => {
-                        let error = AppError::Internal(format!("db write: {e}"));
-                        report_failure(app, state, snapshot, &error).await;
+                    Ok(Err(error)) => report_failure(app, state, snapshot, &error).await,
+                    Err(_) => {
+                        report_failure(
+                            app,
+                            state,
+                            snapshot,
+                            &AppError::Internal("Could not commit LDAP directory".into()),
+                        )
+                        .await
                     }
                 }
             }
-            Err(e) => report_failure(app, state, snapshot, &e).await,
+            Err(error) => {
+                // A failed network attempt still observes out-of-band local
+                // credential changes. Suppress stale error/count payloads.
+                let check_db = db.clone();
+                let check_dir = state.config_dir.clone();
+                let check_snapshot = snapshot.clone();
+                let current = tokio::task::spawn_blocking(move || {
+                    ConfigStore::display_attempt_still_current(
+                        &check_dir,
+                        &check_db,
+                        &check_snapshot,
+                        &attempt,
+                    )
+                })
+                .await;
+                if matches!(current, Ok(Ok(true))) {
+                    report_failure(app, state, snapshot, &error).await;
+                }
+            }
         }
-
-        self.set_org_running(&name, false);
+        self.set_org_running(&name, None);
     }
 
-    fn set_org_running(&self, organization: &str, running: bool) {
+    fn set_org_running(&self, organization: &str, epoch: Option<u64>) {
         if let Ok(mut orgs) = self.inner.running_orgs.lock() {
-            orgs.retain(|name| name != organization);
-            if running {
-                orgs.push(organization.to_string());
+            if let Some(epoch) = epoch {
+                orgs.insert(organization.to_string(), epoch);
+            } else {
+                orgs.remove(organization);
             }
         }
     }
 
-    /// Aggregate status: persistent metadata from the DB + live state.
-    pub fn status(&self, db: &Db, configured_orgs: &[String]) -> SyncStatus {
-        let metas = db.sync_meta().unwrap_or_default();
+    /// Public status contains only current configured source names. Old
+    /// timestamps/counts/errors are withheld while ownership is unverified.
+    pub fn status(&self, db: &Db, configured_orgs: &[String]) -> Result<SyncStatus, AppError> {
+        let epoch = db.visibility_epoch()?;
+        let metas = db.visible_sync_meta()?;
         let running_orgs = self
             .inner
             .running_orgs
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-
-        let mut organizations: Vec<OrgSyncState> = metas
-            .into_iter()
-            .map(|meta| OrgSyncState {
-                organization: meta.organization.clone(),
-                running: running_orgs.contains(&meta.organization),
-                last_sync_at: meta.last_sync_at,
-                last_count: meta.last_count,
-                last_error: meta.last_error,
+        let organizations = configured_orgs
+            .iter()
+            .map(|name| {
+                let meta = metas.iter().find(|meta| &meta.organization == name);
+                OrgSyncState {
+                    organization: name.clone(),
+                    running: running_orgs.get(name) == Some(&epoch),
+                    last_sync_at: meta.and_then(|m| m.last_sync_at),
+                    last_count: meta.and_then(|m| m.last_count),
+                    last_error: meta.and_then(|m| m.last_error.clone()),
+                    verification_required: meta.is_none(),
+                }
             })
             .collect();
-
-        // Organizations from the config without meta (never synchronized yet).
-        for name in configured_orgs {
-            if !organizations
-                .iter()
-                .any(|state| &state.organization == name)
-            {
-                organizations.push(OrgSyncState {
-                    organization: name.clone(),
-                    running: running_orgs.contains(name),
-                    last_sync_at: None,
-                    last_count: None,
-                    last_error: None,
-                });
-            }
-        }
-
-        SyncStatus {
+        db.check_visibility_epoch(epoch)?;
+        Ok(SyncStatus {
+            visibility_epoch: epoch.to_string(),
             running: self.is_running(),
             organizations,
-        }
+        })
     }
-
     /// Background scheduler: startup check + periodic freshness control.
     pub fn spawn_scheduler(self, app: AppHandle) {
         tauri::async_runtime::spawn(async move {
@@ -553,22 +654,40 @@ impl SyncManager {
                 let scheduler_result = tokio::task::spawn_blocking(move || {
                     ConfigStore::load(&config_dir).map(|config| {
                         let needs = policy::needs_sync(&db_check, &config);
-                        (config, needs)
+                        let pending = db_check.external_cache_pending().unwrap_or(false);
+                        (config, needs, pending)
                     })
                 })
                 .await;
 
                 match scheduler_result {
-                    Ok(Ok((config, needs))) => {
+                    Ok(Ok((config, needs, pending))) => {
                         if needs {
                             info!("кэш устарел или пуст — запускаю фоновую синхронизацию");
                             self.run_scheduled(&app).await;
-                        } else if !external_initialized || self.external_refresh_due(&config) {
+                        } else if !external_initialized
+                            || self.external_refresh_due(&config)
+                            || (pending
+                                && config.external_phonebook_enabled
+                                && config.external_phonebook_paths.iter().any(|path| {
+                                    config
+                                        .external_phonebook_intervals
+                                        .get(path)
+                                        .is_some_and(|hours| *hours > 0)
+                                }))
+                        {
                             // External files are still re-read as one atomic
                             // batch; the per-file interval decides when the
                             // batch is due.
-                            spawn_refresh_external(state.db.clone(), config.clone()).await;
-                            self.mark_external_refreshed(&config.external_phonebook_paths);
+                            if spawn_refresh_external(
+                                state.db.clone(),
+                                state.config_dir.clone(),
+                                config.clone(),
+                            )
+                            .await
+                            {
+                                self.mark_external_refreshed(&config.external_phonebook_paths);
+                            }
                         }
                         external_initialized = true;
                     }
@@ -603,32 +722,35 @@ fn is_transient_ldap_error(error: &AppError) -> bool {
 
 /// Loading the external phone file according to the current configuration.
 /// An error (file deleted, broken XML) does not interrupt sync: it is logged.
-fn refresh_external(db: &Db, config: &AppConfig) {
-    match external::refresh(
-        db,
-        config.external_phonebook_enabled,
-        &config.external_phonebook_paths,
-        config.external_hide_ad_duplicates,
-    ) {
+fn refresh_external(db: &Db, dir: &std::path::Path, config: &AppConfig) -> bool {
+    match external::refresh_current(db, dir, config) {
         Ok(external::ExternalRefresh::Loaded { sources, count }) => {
-            info!(
-                files = sources.len(),
-                count, "внешние телефонные файлы загружены"
-            );
+            info!(files = sources.len(), count, "External phonebook refreshed");
+            true
         }
-        Ok(_) => {}
-        Err(e) => warn!(error = %e, "внешний телефонный файл не загружен"),
+        Ok(external::ExternalRefresh::Disabled) => true,
+        Ok(
+            external::ExternalRefresh::Cached { .. }
+            | external::ExternalRefresh::VerificationRequired,
+        ) => false,
+        Err(error) => {
+            warn!(code = error.code(), "External phonebook refresh failed");
+            false
+        }
     }
 }
 
-/// Spawns `refresh_external` on a blocking thread pool so the async runtime
-/// is not blocked by synchronous DB/file I/O. Logs JoinError if the task panics.
-async fn spawn_refresh_external(db: Db, config: AppConfig) {
-    if let Err(e) = tokio::task::spawn_blocking(move || refresh_external(&db, &config)).await {
-        warn!(error = %e, "внешний телефонный файл: ошибка spawn_blocking");
+/// XML loading happens on a blocking worker, before the exact config and
+/// directory-generation commit guard. Failed refreshes are not marked fresh.
+async fn spawn_refresh_external(db: Db, dir: std::path::PathBuf, config: AppConfig) -> bool {
+    match tokio::task::spawn_blocking(move || refresh_external(&db, &dir, &config)).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!("External phonebook refresh task failed");
+            false
+        }
     }
 }
-
 fn emit(app: &AppHandle, event: SyncEvent) {
     if let Err(e) = app.emit(SYNC_EVENT, event) {
         warn!(error = %e, "не удалось отправить событие синхронизации");
@@ -645,15 +767,17 @@ async fn report_failure(
     let config_dir = state.config_dir.clone();
     let saved_connection = snapshot.clone();
     let db_err = state.db.clone();
-    let msg_err = error.to_string();
     let code = error.code().to_string();
     let write_result = tokio::task::spawn_blocking(move || {
         ConfigStore::with_current_sync_connection(&config_dir, &saved_connection, || {
-            warn!(organization = %saved_connection.connection.organization, error = %msg_err, "LDAP sync failed");
-            let result = db_err.set_sync_error_deferred(&saved_connection.connection.organization, &code);
+            warn!(code=%code,"LDAP sync failed");
+            let epoch = db_err.visibility_epoch()?;
+            let result =
+                db_err.set_sync_error_deferred(&saved_connection.connection.organization, &code);
             emit(
                 &finish_app,
                 SyncEvent::Error {
+                    visibility_epoch: epoch.to_string(),
                     organization: saved_connection.connection.organization.clone(),
                     message: code.clone(),
                     code,
@@ -819,5 +943,28 @@ mod tests {
             1,
             "on_finish fired during unwind"
         );
+    }
+}
+
+#[cfg(test)]
+mod public_status_tests {
+    use super::*;
+    #[test]
+    fn hidden_or_removed_source_metadata_is_not_public_status() {
+        let db = Db::open_in_memory().unwrap();
+        db.replace_org_users("Current", &[]).unwrap();
+        db.replace_org_users("Removed", &[]).unwrap();
+        db.hide_directory_source("Current").unwrap();
+        let status = SyncManager::new().status(&db, &["Current".into()]).unwrap();
+        assert_eq!(status.organizations.len(), 1);
+        let source = &status.organizations[0];
+        assert_eq!(source.organization, "Current");
+        assert!(source.verification_required);
+        assert!(
+            source.last_count.is_none()
+                && source.last_sync_at.is_none()
+                && source.last_error.is_none()
+        );
+        assert_eq!(status.visibility_epoch, db.directory_visibility().epoch);
     }
 }

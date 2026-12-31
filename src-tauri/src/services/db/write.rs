@@ -10,7 +10,11 @@ use crate::services::directory_cursor::{DirectoryCommit, DirectoryCursor};
 use super::full_match::unchanged_full_rows;
 use super::lookups::{resolve_lookup, resolve_org, source_kind, upsert_source};
 use super::model::{OrgSyncMeta, UserRecord};
-use super::{unix_now, Db};
+use super::ownership::{
+    external_visible, invalidate_external_suppression, mark_external_visible,
+    persist_visible_owner, visible_owner, DisplayOwner,
+};
+use super::{unix_now, Db, ExternalSnapshot};
 
 impl Db {
     /// Fully replaces the AD source cache: upsert of received records,
@@ -25,7 +29,13 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.replace_org_users_impl(source_org, users, true, None)
+        self.replace_org_users_impl(
+            source_org,
+            users,
+            true,
+            None,
+            Some(super::ownership::FIXTURE_OWNER),
+        )
     }
 
     /// Same as [`replace_org_users`] but skips persisting the in-memory SQLite
@@ -37,7 +47,13 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.replace_org_users_impl(source_org, users, false, None)
+        self.replace_org_users_impl(
+            source_org,
+            users,
+            false,
+            None,
+            Some(super::ownership::FIXTURE_OWNER),
+        )
     }
 
     /// Applies the `uSNChanged` delta without removing disappeared records: deletions
@@ -51,7 +67,13 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.merge_org_users_impl(source_org, users, true, None)
+        self.merge_org_users_impl(
+            source_org,
+            users,
+            true,
+            None,
+            Some(super::ownership::FIXTURE_OWNER),
+        )
     }
 
     /// Same as [`merge_org_users`] but skips persisting the in-memory SQLite
@@ -63,7 +85,13 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.merge_org_users_impl(source_org, users, false, None)
+        self.merge_org_users_impl(
+            source_org,
+            users,
+            false,
+            None,
+            Some(super::ownership::FIXTURE_OWNER),
+        )
     }
 
     /// Fully replaces the external phone file cache
@@ -79,6 +107,7 @@ impl Db {
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
+        let was_visible = external_visible(&tx)?;
         {
             let source_id = upsert_source(&tx, organization, source_kind::EXTERNAL)?;
             insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
@@ -91,8 +120,13 @@ impl Db {
             cleanup_orphans(&tx)?;
             upsert_sync_meta(&tx, source_id, users.len(), None, true)?;
         }
+        mark_external_visible(&tx, false, None)?;
         tx.commit()?;
-        self.invalidate_search_cache();
+        if !was_visible {
+            self.visibility_changed();
+        } else {
+            self.invalidate_search_cache();
+        }
         conn.execute_batch("PRAGMA optimize;")?;
         drop(conn);
         self.flush()?;
@@ -101,60 +135,117 @@ impl Db {
 
     /// Replaces all external phone book sources atomically. Every selected file
     /// is one source; sources that disappeared from the selection are removed.
+    #[cfg(test)]
     pub fn replace_external_sources(
         &self,
         sources: &[(String, Vec<UserRecord>)],
     ) -> Result<usize, AppError> {
-        let mut conn = self.lock();
-        let now = unix_now();
-        let tx = conn.transaction()?;
-        let mut total = 0usize;
-        {
-            tx.execute(
-                "DELETE FROM sources WHERE kind = ?1",
-                rusqlite::params![source_kind::EXTERNAL],
-            )?;
-            for (organization, users) in sources {
-                let source_id = upsert_source(&tx, organization, source_kind::EXTERNAL)?;
-                insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
-                upsert_sync_meta(&tx, source_id, users.len(), None, true)?;
-                total += users.len();
-            }
-            cleanup_orphans(&tx)?;
-        }
-        tx.commit()?;
-        self.invalidate_search_cache();
-        conn.execute_batch("PRAGMA optimize;")?;
-        drop(conn);
-        self.flush()?;
-        Ok(total)
+        self.replace_external_sources_checked(sources, self.external_snapshot()?, false, None)
+            .map(|(count, _)| count)
     }
 
-    /// Removes all external phone file records from the cache (the option is off
-    /// or the path is unset). Returns the number of records that disappeared from results.
-    /// Sync metadata is cascaded away together with sources.
-    pub fn clear_external_users(&self) -> Result<usize, AppError> {
+    #[cfg(test)]
+    pub(crate) fn replace_external_sources_checked(
+        &self,
+        sources: &[(String, Vec<UserRecord>)],
+        snapshot: ExternalSnapshot,
+        depends_on_directory: bool,
+        config_digest: Option<&[u8; 32]>,
+    ) -> Result<(usize, u64), AppError> {
+        self.replace_external_sources_with_provenance(
+            sources,
+            snapshot,
+            depends_on_directory,
+            config_digest,
+            None,
+        )
+    }
+
+    pub(crate) fn replace_external_sources_with_provenance(
+        &self,
+        sources: &[(String, Vec<UserRecord>)],
+        snapshot: ExternalSnapshot,
+        depends_on_directory: bool,
+        config_digest: Option<&[u8; 32]>,
+        origins: Option<&[Option<[u8; 32]>]>,
+    ) -> Result<(usize, u64), AppError> {
+        use super::external_annotations::{batch_digest, BatchPlan};
         let mut conn = self.lock();
+        self.check_external_snapshot(snapshot)?;
+        let now = unix_now();
         let tx = conn.transaction()?;
+        let was_visible = external_visible(&tx)?;
+        let previous = batch_digest(&tx)?;
+        let plan = BatchPlan::prepare(&tx, sources, origins, config_digest)?;
+        let mut total = 0usize;
+        tx.execute(
+            "DELETE FROM sources WHERE kind=?1",
+            rusqlite::params![source_kind::EXTERNAL],
+        )?;
+        for (index, (organization, users)) in sources.iter().enumerate() {
+            let source_id = upsert_source(&tx, organization, source_kind::EXTERNAL)?;
+            insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
+            upsert_sync_meta(&tx, source_id, users.len(), None, true)?;
+            plan.install_source(&tx, index, source_id)?;
+            total += users.len();
+        }
+        cleanup_orphans(&tx)?;
+        mark_external_visible(&tx, depends_on_directory, config_digest)?;
+        plan.install_batch(&tx)?;
+        tx.commit()?;
+        if !was_visible || previous != Some(plan.digest()) {
+            self.visibility_changed();
+        } else {
+            self.invalidate_search_cache();
+        }
+        conn.execute_batch("PRAGMA optimize;")?;
+        let epoch = self.visibility_epoch()?;
+        drop(conn);
+        self.flush()?;
+        self.check_visibility_epoch(epoch)?;
+        Ok((total, epoch))
+    }
+
+    #[cfg(test)]
+    pub fn clear_external_users(&self) -> Result<usize, AppError> {
+        self.clear_external_users_checked(self.external_snapshot()?)
+            .map(|(count, _)| count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_external_users_checked(
+        &self,
+        snapshot: ExternalSnapshot,
+    ) -> Result<(usize, u64), AppError> {
+        let mut conn = self.lock();
+        self.check_external_snapshot(snapshot)?;
+        let tx = conn.transaction()?;
+        let was_visible = external_visible(&tx)?;
         let removed = tx.execute(
-            "DELETE FROM users WHERE source_id IN
-                (SELECT id FROM sources WHERE kind = ?1)",
+            "DELETE FROM users WHERE source_id IN (SELECT id FROM sources WHERE kind=?1)",
             rusqlite::params![source_kind::EXTERNAL],
         )?;
         cleanup_orphans(&tx)?;
         tx.execute(
-            "DELETE FROM sources WHERE kind = ?1",
+            "DELETE FROM sources WHERE kind=?1",
             rusqlite::params![source_kind::EXTERNAL],
         )?;
+        let had_provenance = tx.execute("DELETE FROM external_annotation_sources", [])? > 0;
+        tx.execute("DELETE FROM external_annotation_batch", [])?;
+        mark_external_visible(&tx, false, None)?;
         tx.commit()?;
-        self.invalidate_search_cache();
-        drop(conn);
-        if removed > 0 {
-            self.flush()?;
+        if !was_visible || removed > 0 || had_provenance {
+            self.visibility_changed();
+        } else {
+            self.invalidate_search_cache();
         }
-        Ok(removed)
+        let epoch = self.visibility_epoch()?;
+        drop(conn);
+        // Persist the cleared derivation basis even if there were zero rows.
+        self.flush()?;
+        self.check_visibility_epoch(epoch)?;
+        Ok((removed, epoch))
     }
-
     #[cfg(test)]
     pub fn set_sync_error(&self, organization: &str, message: &str) -> Result<(), AppError> {
         self.set_sync_error_deferred(organization, message)?;
@@ -181,14 +272,29 @@ impl Db {
     }
 
     pub fn sync_meta(&self) -> Result<Vec<OrgSyncMeta>, AppError> {
+        self.sync_metadata(false)
+    }
+
+    pub(crate) fn visible_sync_meta(&self) -> Result<Vec<OrgSyncMeta>, AppError> {
+        let epoch = self.visibility_epoch()?;
+        let metas = self.sync_metadata(true)?;
+        self.check_visibility_epoch(epoch)?;
+        Ok(metas)
+    }
+
+    fn sync_metadata(&self, visible_only: bool) -> Result<Vec<OrgSyncMeta>, AppError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let visibility = if visible_only {
+            "JOIN visible_sources_v2 ON visible_sources_v2.id=sources.id"
+        } else {
+            ""
+        };
+        let mut stmt=conn.prepare(&format!(
             "SELECT sources.name, sync_meta.last_sync_at, sync_meta.last_count, sync_meta.last_error,
                     sync_meta.last_usn, sync_meta.last_full_sync_at
-             FROM sync_meta
-             JOIN sources ON sources.id = sync_meta.source_id
-             ORDER BY sources.name",
-        )?;
+             FROM sync_meta JOIN sources ON sources.id=sync_meta.source_id
+             {visibility} ORDER BY sources.name"
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok(OrgSyncMeta {
                 organization: row.get(0)?,
@@ -219,19 +325,36 @@ impl Db {
     /// The caller has completed and verified the entire LDAP selection and
     /// holds the existing current-config commit guard. Rows and cursor share
     /// one SQLite transaction; stale deltas fail before changing any row.
+    #[cfg(test)]
     pub(crate) fn apply_directory_selection_deferred(
         &self,
         source_org: &str,
         users: &[UserRecord],
         selection: &DirectoryCommit,
     ) -> Result<usize, AppError> {
-        if selection.full() {
-            self.replace_org_users_impl(source_org, users, false, Some(selection))
-        } else {
-            self.merge_org_users_impl(source_org, users, false, Some(selection))
-        }
+        self.apply_owned_directory_selection_deferred(
+            source_org,
+            users,
+            selection,
+            super::ownership::FIXTURE_OWNER,
+        )
     }
 
+    /// The production path cannot commit directory rows without an explicit
+    /// display owner established by the current local/online evidence guard.
+    pub(crate) fn apply_owned_directory_selection_deferred(
+        &self,
+        source_org: &str,
+        users: &[UserRecord],
+        selection: &DirectoryCommit,
+        owner: DisplayOwner,
+    ) -> Result<usize, AppError> {
+        if selection.full() {
+            self.replace_org_users_impl(source_org, users, false, Some(selection), Some(owner))
+        } else {
+            self.merge_org_users_impl(source_org, users, false, Some(selection), Some(owner))
+        }
+    }
     // ---- private helpers ----------------------------------------------------
 
     fn replace_org_users_impl(
@@ -240,14 +363,17 @@ impl Db {
         users: &[UserRecord],
         flush: bool,
         selection: Option<&DirectoryCommit>,
+        owner: Option<DisplayOwner>,
     ) -> Result<usize, AppError> {
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
-        {
+        let external_before = external_visible(&tx)?;
+        let mut visibility_changed = {
             let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
-            insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
-            delete_vanished(&tx, source_id)?;
+            let prior_owner = visible_owner(&tx, source_id)?;
+            let changed = insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
+            let removed = delete_vanished(&tx, source_id)?;
             cleanup_orphans(&tx)?;
             let legacy_usn = if selection.is_none() {
                 max_usn(users)
@@ -258,9 +384,21 @@ impl Db {
             if let Some(selection) = selection {
                 persist_directory_cursor(&tx, source_id, selection.next.as_ref())?;
             }
+            if let Some(owner) = owner {
+                persist_visible_owner(&tx, source_id, owner)?;
+            }
+            prior_owner != owner || changed || removed > 0
+        };
+        if visibility_changed {
+            invalidate_external_suppression(&tx)?;
         }
+        visibility_changed |= external_before && !external_visible(&tx)?;
         tx.commit()?;
-        self.invalidate_search_cache();
+        if visibility_changed {
+            self.visibility_changed();
+        } else {
+            self.invalidate_search_cache();
+        }
         conn.execute_batch("PRAGMA optimize;")?;
         drop(conn);
         if flush {
@@ -276,13 +414,20 @@ impl Db {
         users: &[UserRecord],
         flush: bool,
         selection: Option<&DirectoryCommit>,
+        owner: Option<DisplayOwner>,
     ) -> Result<usize, AppError> {
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
-        let total = {
+        let external_before = external_visible(&tx)?;
+        let (total, changed) = {
             let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
             if let Some(selection) = selection {
+                if owner.is_none() || visible_owner(&tx, source_id)? != owner {
+                    return Err(AppError::LdapProtocol(
+                        "LDAP directory display owner changed before commit".into(),
+                    ));
+                }
                 let current = read_directory_cursor(&tx, source_org)?;
                 if current.as_ref() != selection.prior.as_ref()
                     || !selection
@@ -301,7 +446,7 @@ impl Db {
                     ));
                 }
             }
-            insert_users(&tx, source_id, users, now, RowUpdateMode::Delta)?;
+            let changed = insert_users(&tx, source_id, users, now, RowUpdateMode::Delta)?;
             let total: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM users WHERE source_id = ?1",
                 [source_id],
@@ -316,10 +461,18 @@ impl Db {
             if let Some(selection) = selection {
                 persist_directory_cursor(&tx, source_id, selection.next.as_ref())?;
             }
-            total as usize
+            if let Some(owner) = owner {
+                persist_visible_owner(&tx, source_id, owner)?;
+            }
+            (total as usize, changed)
         };
+        let external_hidden = external_before && !external_visible(&tx)?;
         tx.commit()?;
-        self.invalidate_search_cache();
+        if changed || external_hidden {
+            self.visibility_changed();
+        } else {
+            self.invalidate_search_cache();
+        }
         drop(conn);
         if flush {
             self.flush()?;
@@ -402,7 +555,7 @@ fn insert_users(
     users: &[UserRecord],
     now: i64,
     mode: RowUpdateMode,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS seen_guids (object_guid TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS chunk_guids (object_guid TEXT PRIMARY KEY);
@@ -410,8 +563,29 @@ fn insert_users(
          DELETE FROM seen_guids;",
     )?;
 
-    let mut insert_seen =
-        tx.prepare("INSERT OR IGNORE INTO seen_guids (object_guid) VALUES (?1)")?;
+    // Build the already-required seen set once. The existing source index
+    // proves there are no other actual source IDs in the common single-source
+    // case; no source metadata or visibility assertion is trusted here.
+    {
+        let mut insert_seen =
+            tx.prepare("INSERT OR IGNORE INTO seen_guids (object_guid) VALUES (?1)")?;
+        for user in users {
+            insert_seen.execute(rusqlite::params![user.object_guid])?;
+        }
+    }
+    let has_other_source: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE source_id < ?1)
+             OR EXISTS(SELECT 1 FROM users WHERE source_id > ?1)
+             OR EXISTS(SELECT 1 FROM users WHERE source_id IS NULL)",
+        [source_id],
+        |row| row.get(0),
+    )?;
+    if has_other_source && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM seen_guids c CROSS JOIN users u ON u.object_guid=c.object_guid WHERE u.source_id IS NOT ?1)",
+        [source_id], |row| row.get::<_,bool>(0),
+    )? {
+        return Err(AppError::Validation("Contact identifier belongs to another source".into()));
+    }
     let mut insert_chunk_guid =
         tx.prepare("INSERT OR IGNORE INTO chunk_guids (object_guid) VALUES (?1)")?;
     let mut insert_chunk_changed =
@@ -436,6 +610,9 @@ fn insert_users(
             usn_changed, updated_at, photo
          ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
     )?;
+    let mut insert_company_label = tx.prepare(
+        "INSERT INTO user_company_label(object_guid,source_id,org_id,name) VALUES(?1,?2,?3,?4)",
+    )?;
     let mut insert_substr =
         tx.prepare("INSERT INTO users_substr (object_guid, hay, phones) VALUES (?1, ?2, ?3)")?;
     let mut insert_fts = tx.prepare(
@@ -452,16 +629,15 @@ fn insert_users(
         HashSet::new()
     };
 
+    let mut any_changed = false;
     for chunk in users.chunks(INSERT_CHUNK_SIZE) {
         tx.execute("DELETE FROM chunk_guids", [])?;
         tx.execute("DELETE FROM chunk_changed", [])?;
-        for user in chunk {
-            insert_seen.execute(rusqlite::params![user.object_guid])?;
-            if mode == RowUpdateMode::Delta {
+        if mode == RowUpdateMode::Delta {
+            for user in chunk {
                 insert_chunk_guid.execute(rusqlite::params![user.object_guid])?;
             }
         }
-
         let mut existing: HashMap<String, Option<i64>> = HashMap::new();
         if mode == RowUpdateMode::Delta {
             let rows =
@@ -481,6 +657,7 @@ fn insert_users(
                 ),
             };
             if !unchanged {
+                any_changed = true;
                 changed.insert(user.object_guid.as_str());
                 insert_chunk_changed.execute(rusqlite::params![user.object_guid])?;
             }
@@ -526,6 +703,20 @@ fn insert_users(
                 now,
                 user.photo,
             ])?;
+            if let (Some(org_id), Some(name)) = (
+                org_id,
+                user.company
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty()),
+            ) {
+                insert_company_label.execute(rusqlite::params![
+                    user.object_guid,
+                    source_id,
+                    org_id,
+                    name
+                ])?;
+            }
             let (hay, phones) = substr_columns(user);
             insert_substr.execute(rusqlite::params![user.object_guid, hay, phones])?;
             insert_fts.execute(rusqlite::params![
@@ -539,16 +730,15 @@ fn insert_users(
             ])?;
         }
     }
-    Ok(())
+    Ok(any_changed)
 }
 
 /// Deletes employees that disappeared from this source's catalog.
-fn delete_vanished(tx: &Transaction<'_>, source_id: i64) -> Result<(), AppError> {
-    tx.execute(
+fn delete_vanished(tx: &Transaction<'_>, source_id: i64) -> Result<usize, AppError> {
+    Ok(tx.execute(
         "DELETE FROM users WHERE source_id = ?1 AND object_guid NOT IN (SELECT object_guid FROM seen_guids)",
         rusqlite::params![source_id],
-    )?;
-    Ok(())
+    )?)
 }
 
 /// Cleanup of orphaned search index rows and lookup values,

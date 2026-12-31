@@ -8,15 +8,20 @@ import { personNameForLanguage } from '@/lib/transliteration';
 import { generateVcard } from '@/lib/vcard';
 import { getContactsService, isMockMode } from '@/services/ContactsService';
 import { useAppStore } from '@/store/useAppStore';
+import { currentDirectorySnapshot, guardDirectoryResult, useDirectoryVisibility } from '@/api/directoryVisibility';
 import type { Contact } from '@/types';
 
 /** Contact card: a point selection by id (faster and more precise than searching the list). */
 export function useContact(id: string | null) {
   const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
   return useQuery({
-    queryKey: ['contact', id, testMode],
-    queryFn: () => getContactsService().getById(id as string),
-    enabled: Boolean(id),
+    queryKey: ['contact', id, testMode, visibility.generation],
+    queryFn: () =>
+      testMode
+        ? getContactsService().getById(id as string)
+        : guardDirectoryResult(() => getContactsService().getById(id as string), visibility),
+    enabled: visibility.available && Boolean(id),
     staleTime: 60_000,
   });
 }
@@ -28,12 +33,16 @@ export function useContact(id: string | null) {
  */
 export function useContactPhoto(id: string | null) {
   const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
   const showAvatars = useAppStore((state) => state.showAvatars);
   return useQuery({
-    queryKey: ['contact-photo', id, testMode],
-    queryFn: () => getContactsService().getPhoto(id as string),
+    queryKey: ['contact-photo', id, testMode, visibility.generation],
+    queryFn: () =>
+      testMode
+        ? getContactsService().getPhoto(id as string)
+        : guardDirectoryResult(() => getContactsService().getPhoto(id as string), visibility),
     // Do not request AD photos while avatars are disabled.
-    enabled: Boolean(id) && showAvatars,
+    enabled: visibility.available && Boolean(id) && showAvatars,
     staleTime: 5 * 60_000,
     retry: false,
   });
@@ -46,7 +55,15 @@ export function useContactPhoto(id: string | null) {
  */
 export function useVcard(contact: Contact | null | undefined): string {
   const { i18n } = useTranslation();
-  const [vcard, setVcard] = useState('');
+  const [vcard, setVcard] = useState<{
+    value: string;
+    generation: number;
+    source: Contact | null | undefined;
+    displayName: string;
+    external: boolean;
+  }>({ value: '', generation: -1, source: null, displayName: '', external: false });
+  const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
   const displayName = contact ? personNameForLanguage(contact.fullName, i18n.language) : '';
   // The enterprise tab of the non-global version: the QR substitutes the external
   // IP telephony number (the internal one is not dialable from outside). In the global
@@ -55,8 +72,14 @@ export function useVcard(contact: Contact | null | undefined): string {
   const preferExternalPhone = activeTab === 'kmaruda';
 
   useEffect(() => {
-    if (!contact) {
-      setVcard('');
+    if (!contact || !visibility.available) {
+      setVcard({
+        value: '',
+        generation: visibility.generation,
+        source: contact,
+        displayName,
+        external: preferExternalPhone,
+      });
       return;
     }
 
@@ -69,7 +92,13 @@ export function useVcard(contact: Contact | null | undefined): string {
       mock: isMockMode(),
     });
     if (isMockMode()) {
-      setVcard(fallback);
+      setVcard({
+        value: fallback,
+        generation: visibility.generation,
+        source: contact,
+        displayName,
+        external: preferExternalPhone,
+      });
       return;
     }
 
@@ -88,21 +117,39 @@ export function useVcard(contact: Contact | null | undefined): string {
         email: contact.email ?? null,
       })
       .then((value) => {
-        if (!cancelled) {
-          setVcard(value);
+        if (!cancelled && currentDirectorySnapshot(visibility)) {
+          setVcard({
+            value,
+            generation: visibility.generation,
+            source: contact,
+            displayName,
+            external: preferExternalPhone,
+          });
         }
       })
       .catch(() => {
         console.warn('[vcard] backend unavailable, using local generator');
-        if (!cancelled) {
-          setVcard(fallback);
+        if (!cancelled && currentDirectorySnapshot(visibility)) {
+          setVcard({
+            value: fallback,
+            generation: visibility.generation,
+            source: contact,
+            displayName,
+            external: preferExternalPhone,
+          });
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [contact, displayName, preferExternalPhone]);
+  }, [contact, displayName, preferExternalPhone, visibility]);
 
-  return vcard;
+  return visibility.available &&
+    vcard.generation === visibility.generation &&
+    vcard.source === contact &&
+    vcard.displayName === displayName &&
+    vcard.external === preferExternalPhone
+    ? vcard.value
+    : '';
 }

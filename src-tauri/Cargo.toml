@@ -63,6 +63,8 @@ getrandom = "0.2"
 keyring = { version = "3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 sha2 = "0.10"
+hkdf = "=0.12.4"
+hmac = "=0.12.1"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
@@ -74,8 +76,11 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Controls",
     "Win32_Foundation",
     "Win32_Security_Cryptography",
+    "Win32_Security_Authentication_Identity",
+    "Win32_System_Threading",
     "Win32_Security_Credentials",
     "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

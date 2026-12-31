@@ -100,7 +100,14 @@
     "open": "Kontaktları aç",
     "quit": "Çıx"
   },
+  "annotations": {
+    "legacyNotice": "Əvvəlki sevimlilər və yerli daxil edilmiş sahələr şifrələnmiş halda saxlanılır. Cari kataloqa yenidən əlavə edin.",
+    "unavailable": "Yerli kontakt məlumatları əlçatan deyil. Kataloq sahələri əlçatandır.",
+    "saveFailed": "Yerli dəyişikliyin saxlanması təsdiqlənmədi.",
+    "retry": "Təkrar cəhd et"
+  },
   "sync": {
+    "verificationRequired": "Kataloqa giriş yenidən təsdiqlənməlidir.",
     "running": "AD ilə sinxronizasiya…",
     "progress": "Alınan qeydlər: {{count}}",
     "firstRun": "İlk Active Directory sinxronizasiyası",

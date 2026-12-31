@@ -29,13 +29,17 @@ pub async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, A
     let db = state.db.clone();
     let sync = state.sync.clone();
     let config_dir = state.config_dir.clone();
-    super::run_blocking(move || {
+    let epoch = db.visibility_epoch()?;
+    let read_db = db.clone();
+    let result = super::run_blocking(move || {
         let configured: Vec<String> = ConfigStore::load(&config_dir)?
             .ldap_configs
             .into_iter()
             .map(|org| org.organization)
             .collect();
-        Ok(sync.status(&db, &configured))
+        sync.status(&read_db, &configured)
     })
-    .await
+    .await?;
+    db.check_visibility_epoch(epoch)?;
+    Ok(result)
 }

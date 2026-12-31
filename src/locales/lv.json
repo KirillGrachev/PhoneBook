@@ -100,7 +100,14 @@
     "open": "Atvērt kontaktus",
     "quit": "Iziet"
   },
+  "annotations": {
+    "legacyNotice": "Iepriekšējās izlases un lokāli ievadītie lauki ir saglabāti šifrētā veidā. Pievienojiet tos pašreizējam direktorijam atkārtoti.",
+    "unavailable": "Lokālie kontaktu dati nav pieejami. Direktorija lauki joprojām ir pieejami.",
+    "saveFailed": "Neizdevās apstiprināt lokālās izmaiņas saglabāšanu.",
+    "retry": "Mēģināt vēlreiz"
+  },
   "sync": {
+    "verificationRequired": "Piekļuve direktorijam ir jāapstiprina atkārtoti.",
     "running": "Sinhronizē ar AD…",
     "progress": "Iegūti ieraksti: {{count}}",
     "firstRun": "Pirmā Active Directory sinhronizācija",

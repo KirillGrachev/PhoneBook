@@ -30,7 +30,16 @@ pub fn needs_sync(db: &Db, config: &AppConfig) -> bool {
             .iter()
             .find(|meta| meta.organization == org.organization)
             .and_then(|meta| meta.last_sync_at);
-        organization_due(last, config.sync_interval_hours, now)
+        let visible = db
+            .current_display_owner(&org.organization)
+            .ok()
+            .flatten()
+            .is_some();
+        organization_due(
+            if visible { last } else { None },
+            config.sync_interval_hours,
+            now,
+        )
     })
 }
 
@@ -167,5 +176,31 @@ mod tests {
             needs_sync(&db, &config),
             "кэш старше интервала — нужна синхронизация"
         );
+    }
+}
+
+#[cfg(test)]
+mod hidden_source_tests {
+    use super::*;
+    #[test]
+    fn fresh_metadata_cannot_skip_a_hidden_source() {
+        let db = Db::open_in_memory().unwrap();
+        let config = AppConfig {
+            ldap_configs: vec![LdapOrgConfig {
+                organization: "Fixture".into(),
+                ldap_url: "ldaps://directory.invalid".into(),
+                base_dn: "DC=fixture".into(),
+                bind_dn: None,
+                use_start_tls: false,
+                allow_invalid_tls: false,
+                use_integrated_auth: true,
+                has_password: false,
+            }],
+            ..Default::default()
+        };
+        db.replace_org_users("Fixture", &[]).unwrap();
+        assert!(!needs_sync(&db, &config));
+        db.hide_directory_source("Fixture").unwrap();
+        assert!(needs_sync(&db, &config));
     }
 }

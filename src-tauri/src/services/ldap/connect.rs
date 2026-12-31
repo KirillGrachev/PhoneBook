@@ -20,6 +20,7 @@ pub(super) struct LdapSession {
     pub(super) ldap: ldap3::Ldap,
     /// URL of the controller that accepted the connection.
     pub(super) url: String,
+    pub(super) normal_auth_context: bool,
     driver: JoinHandle<()>,
 }
 
@@ -101,15 +102,15 @@ pub(super) async fn connect_and_bind(
         async move {
             let mut session = connect_single(credentials, url).await?;
             match bind(&mut session.ldap, credentials, url).await {
-                Ok(bind_ms) => Ok((session, bind_ms)),
+                Ok((bind_ms, normal_auth_context)) => {
+                    session.normal_auth_context = normal_auth_context;
+                    Ok((session, bind_ms))
+                }
                 Err(error) => {
                     // Dropping `session` aborts the driver task and closes the
                     // socket of the rejected controller before we move on.
-                    if is_transient_bind_error(&error) {
-                        debug!(url, error = %error, "LDAP: bind не удался, пробую следующий контроллер");
-                    } else {
-                        debug!(url, error = %error, "LDAP: bind отклонён, прекращаю перебор контроллеров");
-                    }
+                    debug!(code = error.code(), "LDAP connection attempt failed");
+
                     Err(error)
                 }
             }
@@ -135,8 +136,9 @@ async fn connect_single(
     let (conn, ldap) = LdapConnAsync::with_settings(settings, url)
         .await
         .map_err(|error| {
-            debug!(url, error = %error, "LDAP: контроллер недоступен, пробую следующий");
-            classify_error(url, &error)
+            let classified = classify_error(url, &error);
+            debug!(code = classified.code(), "LDAP connection attempt failed");
+            classified
         })?;
 
     // The connection driver must live for the whole time we work with LDAP.
@@ -156,6 +158,7 @@ async fn connect_single(
     Ok(LdapSession {
         ldap,
         url: url.to_string(),
+        normal_auth_context: false,
         driver,
     })
 }
@@ -214,7 +217,7 @@ pub(super) async fn bind(
     ldap: &mut ldap3::Ldap,
     credentials: &DirectoryCredentials<'_>,
     url: &str,
-) -> Result<u64, AppError> {
+) -> Result<(u64, bool), AppError> {
     let started = std::time::Instant::now();
 
     if credentials.use_integrated_auth {
@@ -222,16 +225,24 @@ pub(super) async fn bind(
         {
             // Kerberos/NTLM ticket of the current logged-in system user (SSPI).
             let fqdn = extract_host_fqdn(url);
-            debug!(fqdn = %fqdn, "LDAP: интегрированная аутентификация (GSSAPI/SSPI)");
-            let result = ldap
-                .with_timeout(credentials.operation_timeout())
-                .sasl_gssapi_bind(&fqdn)
-                .await
-                .map_err(|e| classify_error(url, &e))?;
+            debug!("LDAP integrated bind");
+            use std::future::{poll_fn, Future};
+            let mut context_verified = true;
+            let mut pending = Box::pin(
+                ldap.with_timeout(credentials.operation_timeout())
+                    .sasl_gssapi_bind(&fqdn),
+            );
+            let result = poll_fn(|cx| {
+                context_verified &=
+                    crate::services::config::evidence::normal_integrated_bind_context();
+                pending.as_mut().poll(cx)
+            })
+            .await
+            .map_err(|e| classify_error(url, &e))?;
             if result.rc != 0 {
                 return Err(AppError::LdapAuth(auth_error_text(result.rc, &result.text)));
             }
-            return Ok(started.elapsed().as_millis() as u64);
+            return Ok((started.elapsed().as_millis() as u64, context_verified));
         }
         #[cfg(not(windows))]
         {
@@ -249,7 +260,7 @@ pub(super) async fn bind(
             .filter(|value| !value.trim().is_empty()),
     ) else {
         debug!("LDAP: анонимный bind");
-        return Ok(0);
+        return Ok((0, false));
     };
 
     let result = ldap
@@ -262,7 +273,7 @@ pub(super) async fn bind(
     }
     let elapsed = started.elapsed().as_millis() as u64;
     debug!(elapsed_ms = elapsed, "LDAP: bind выполнен");
-    Ok(elapsed)
+    Ok((elapsed, true))
 }
 #[cfg(test)]
 mod tests {

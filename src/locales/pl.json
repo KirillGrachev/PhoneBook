@@ -100,7 +100,14 @@
     "open": "Otwórz kontakty",
     "quit": "Zakończ"
   },
+  "annotations": {
+    "legacyNotice": "Wcześniejsze ulubione kontakty i lokalnie wprowadzone pola są zachowane w postaci zaszyfrowanej. Dodaj je ponownie do bieżącego katalogu.",
+    "unavailable": "Lokalne dane kontaktów są niedostępne. Pola katalogu pozostają dostępne.",
+    "saveFailed": "Nie można potwierdzić zapisania lokalnej zmiany.",
+    "retry": "Ponów"
+  },
   "sync": {
+    "verificationRequired": "Dostęp do katalogu wymaga ponownej weryfikacji.",
     "running": "Synchronizacja z AD…",
     "progress": "Pobrane rekordy: {{count}}",
     "firstRun": "Pierwsza synchronizacja Active Directory",

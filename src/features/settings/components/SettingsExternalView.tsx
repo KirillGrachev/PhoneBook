@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { Select } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import { configApi } from '@/api/directory';
+import { currentDirectorySnapshot, getDirectorySnapshot } from '@/api/directoryVisibility';
 import { DIRECTORY_QUERY_KEYS } from '@/hooks/useSyncStatus';
 import { translateBackendError } from '@/lib/errors';
 import { cn } from '@/lib/utils';
@@ -59,9 +60,14 @@ export function SettingsExternalView() {
       setExternalBusy(true);
     }
     try {
+      const visibility = getDirectorySnapshot();
       const result = await configApi.refreshExternalPhonebook();
       invalidateDirectory();
-      if (result.state === 'loaded') {
+      if (result.state === 'verificationRequired') {
+        toast.warning(t('sync.verificationRequired'), { id: 'external-refresh-status' });
+      } else if (!currentDirectorySnapshot(visibility)) {
+        return;
+      } else if (result.state === 'loaded') {
         const organizations = result.sources?.map((source) => source.organization).join(', ') ?? '';
         toast.success(
           t('settings.externalLoaded', {
@@ -70,8 +76,6 @@ export function SettingsExternalView() {
             org: organizations,
           }),
         );
-      } else if (result.state === 'cleared') {
-        toast.success(t('settings.externalCleared', { count: result.cleared ?? 0 }));
       } else if (result.state === 'cached') {
         toast.warning(t('settings.externalCached', { count: result.count ?? 0 }));
       }

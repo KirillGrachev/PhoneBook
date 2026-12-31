@@ -16,22 +16,26 @@ pub(super) mod source_kind {
     pub const EXTERNAL: &str = "external";
 }
 
-/// Sync source row: created on first access.
-///
-/// `kind` is updated on a name collision: the source name is unique, while the type
-/// determines which mechanism owns the source cache (AD sync or
-/// external file) - callers exclude collisions before reaching here.
+/// Sync source row: created on first access. A source kind is immutable.
+/// Rechecking the collision here closes the gap between external-source
+/// discovery and commit: an AD cache must never become visible as external.
 pub(super) fn upsert_source(conn: &Connection, name: &str, kind: &str) -> Result<i64, AppError> {
     conn.execute(
         "INSERT INTO sources (name, kind) VALUES (?1, ?2)
-         ON CONFLICT(name) DO UPDATE SET kind = excluded.kind",
+         ON CONFLICT(name) DO NOTHING",
         rusqlite::params![name, kind],
     )?;
-    Ok(conn.query_row(
-        "SELECT id FROM sources WHERE name = ?1",
+    let (id, saved_kind): (i64, String) = conn.query_row(
+        "SELECT id,kind FROM sources WHERE name=?1",
         rusqlite::params![name],
-        |row| row.get(0),
-    )?)
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if saved_kind != kind {
+        return Err(AppError::Validation(
+            "Directory source name conflict".into(),
+        ));
+    }
+    Ok(id)
 }
 
 /// Organization id by the value of the AD `company` attribute.

@@ -77,9 +77,12 @@ impl Db {
     /// Duplicate clusters of the current cache (empty - nothing to remove).
     /// Not needed outside the module: the [`DuplicatesPreview`] summary is exposed.
     pub(crate) fn find_duplicates(&self) -> Result<Vec<DuplicateGroup>, AppError> {
+        let epoch = self.visibility_epoch()?;
         let conn = self.lock();
         let rows = Self::duplicate_rows(&conn)?;
-        Ok(cluster_duplicates(rows))
+        let groups = cluster_duplicates(rows);
+        self.check_visibility_epoch(epoch)?;
+        Ok(groups)
     }
 
     /// Summary for the settings preview.
@@ -102,6 +105,7 @@ impl Db {
     /// orphaned lookups, and resave the container. Returns the number of
     /// deleted records.
     pub fn deduplicate(&self) -> Result<usize, AppError> {
+        let epoch = self.visibility_epoch()?;
         let mut conn = self.lock();
         let rows = Self::duplicate_rows(&conn)?;
         let groups = cluster_duplicates(rows);
@@ -111,6 +115,7 @@ impl Db {
         }
         let guids: Vec<String> = groups.iter().flat_map(|g| g.remove_guids.clone()).collect();
         let removed = guids.len();
+        self.check_visibility_epoch(epoch)?;
         let tx = conn.transaction()?;
         for chunk in guids.chunks(400) {
             let placeholders = vec!["?"; chunk.len()].join(",");
@@ -130,8 +135,8 @@ impl Db {
                  (SELECT org_id FROM users WHERE org_id IS NOT NULL);",
         )?;
         tx.commit()?;
-        // A successful cleanup changes search results even if persistence fails.
-        self.invalidate_search_cache();
+        // The preview and all contact actions must be renewed after removal.
+        self.visibility_changed();
         drop(conn);
         self.flush()?;
         Ok(removed)
@@ -145,7 +150,7 @@ impl Db {
             "SELECT users.object_guid, users.display_name, users.email, users.ip_phone, \
                     users.phone_external, users.phone_mobile, users.sam_account_name, \
                     users.title, users.department_id, users.pager \
-             FROM users JOIN sources ON sources.id = users.source_id \
+             FROM visible_users_v2 AS users JOIN sources ON sources.id = users.source_id \
              WHERE sources.kind = 'ad'",
         )?;
         let mapped = stmt.query_map([], |row| {

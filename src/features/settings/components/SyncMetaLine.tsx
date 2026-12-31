@@ -10,6 +10,7 @@ export interface SyncMetaLineProps {
     lastSyncAt: number | null;
     lastCount: number | null;
     lastError: string | null;
+    verificationRequired?: boolean;
   }[];
   locale: string;
 }
@@ -20,6 +21,10 @@ export function SyncMetaLine({ organization, syncStates, locale }: SyncMetaLineP
   const meta = syncStates.find((state) => state.organization === organization);
   if (!organization || !meta) {
     return null;
+  }
+
+  if (meta.verificationRequired) {
+    return <span className="text-[13px] text-amber-500 font-medium">{t('sync.verificationRequired')}</span>;
   }
 
   if (meta.lastError) {

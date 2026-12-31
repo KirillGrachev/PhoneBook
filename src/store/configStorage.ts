@@ -15,6 +15,7 @@ import { toast } from 'sonner';
 import type { StateStorage } from 'zustand/middleware';
 
 import { configApi } from '@/api/directory';
+import { beginDirectoryMutation } from '@/api/directoryVisibility';
 import type { AppConfigDto, LdapOrgInput } from '@/api/contracts';
 import i18n from '@/lib/i18n';
 import { normalizeLanguage } from '@/lib/languages';
@@ -51,7 +52,41 @@ interface PersistedState {
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingValue: string | null = null;
+let pendingValue: { value: string; revision: number } | null = null;
+let saveRevision = 0;
+let savedOwnerScope: string | null = null;
+let releaseOwnerQuarantine: (() => void) | null = null;
+
+function ownerScope(state: Partial<PersistedState>): string {
+  const orgs = (state.ldapConfigs ?? [])
+    .filter((org) => org.organization.trim() !== '')
+    .map(toLdapOrgInput)
+    .sort((a, b) => a.organization.localeCompare(b.organization));
+  return JSON.stringify([
+    state.testMode ?? false,
+    orgs,
+    state.externalPhonebookEnabled ?? false,
+    state.externalPhonebookPaths ?? [],
+    state.externalHideAdDuplicates ?? true,
+  ]);
+}
+
+function quarantineOwnerChange(scope: string): void {
+  if (scope !== savedOwnerScope && !releaseOwnerQuarantine) {
+    releaseOwnerQuarantine = () => {};
+    releaseOwnerQuarantine = beginDirectoryMutation();
+  }
+}
+
+function settleOwnerChange(saved: AppConfigDto, revision: number): void {
+  savedOwnerScope = ownerScope(saved);
+  // A newer pending configuration must not be reauthorized by an older reply.
+  if (saveRevision === revision) {
+    const release = releaseOwnerQuarantine;
+    releaseOwnerQuarantine = null;
+    release?.();
+  }
+}
 /**
  * The config is read once for the initial language and then reused by the
  * zustand hydration: without this cache the encrypted config is decrypted
@@ -98,10 +133,10 @@ async function loadConfigWithRetry(): Promise<AppConfigDto> {
   throw lastError;
 }
 
-function enqueueSave(value: string): void {
+function enqueueSave(pending: { value: string; revision: number }): void {
   saveQueue = saveQueue.then(
-    () => persistNow(value),
-    () => persistNow(value),
+    () => persistNow(pending.value, pending.revision),
+    () => persistNow(pending.value, pending.revision),
   );
 }
 
@@ -127,7 +162,7 @@ function toLdapOrgInput(config: AppConfigDto['ldapConfigs'][number]): LdapOrgInp
   };
 }
 
-async function persistNow(value: string): Promise<void> {
+async function persistNow(value: string, revision: number): Promise<void> {
   try {
     const parsed = JSON.parse(value) as { state?: Partial<PersistedState> };
     const state = parsed.state ?? {};
@@ -142,8 +177,8 @@ async function persistNow(value: string): Promise<void> {
       ldapConnectTimeoutSecs: state.ldapConnectTimeoutSecs ?? 15,
       ldapOperationTimeoutSecs: state.ldapOperationTimeoutSecs ?? 30,
       hideEmptyContacts: state.hideEmptyContacts ?? true,
-      emailOverrides: state.emailOverrides ?? {},
-      savedContactIds: state.savedContactIds ?? [],
+      emailOverrides: {},
+      savedContactIds: [],
       orgGroups: state.orgGroups ?? [],
       enterpriseGroupId: state.enterpriseGroupId ?? null,
       externalPhonebookPath: (state.externalPhonebookPaths ?? [])[0] ?? null,
@@ -155,6 +190,9 @@ async function persistNow(value: string): Promise<void> {
       // while an unfilled card is not an organization yet.
       ldapConfigs: (state.ldapConfigs ?? []).filter((org) => org.organization.trim() !== '').map(toLdapOrgInput),
     });
+
+    settleOwnerChange(saved, revision);
+    if (revision !== saveRevision) return;
 
     // The backend normalized the config (trim, validation, hasPassword from the keyring).
     // We apply the divergences back into the store without provoking a new cycle.
@@ -191,7 +229,9 @@ function scheduleSave(value: string): void {
   if (saveSuppressed) {
     return;
   }
-  pendingValue = value;
+  const parsed = JSON.parse(value) as { state?: Partial<PersistedState> };
+  pendingValue = { value, revision: ++saveRevision };
+  quarantineOwnerChange(ownerScope(parsed.state ?? {}));
   if (saveTimer) {
     clearTimeout(saveTimer);
   }
@@ -211,6 +251,7 @@ export const configStorage: StateStorage = {
     try {
       const config = await loadConfigWithRetry();
       saveSuppressed = false;
+      savedOwnerScope = ownerScope(config);
       return JSON.stringify({
         state: {
           theme: config.theme,
@@ -226,9 +267,9 @@ export const configStorage: StateStorage = {
           ldapConnectTimeoutSecs: config.ldapConnectTimeoutSecs ?? 15,
           ldapOperationTimeoutSecs: config.ldapOperationTimeoutSecs ?? 30,
           hideEmptyContacts: config.hideEmptyContacts,
-          emailOverrides: config.emailOverrides,
+          emailOverrides: {},
           ldapConfigs: config.ldapConfigs,
-          savedContactIds: config.savedContactIds,
+          savedContactIds: [],
           // Organization groups and the enterprise tab mark must
           // survive restart: without them hydration wiped the imported
           // and created groups with the default empty value.
@@ -273,8 +314,6 @@ export async function flushConfigSave(): Promise<void> {
   pendingValue = null;
   // Drain queued saves first: queued values are older than pendingValue,
   // so they must reach disk before the latest state.
+  if (value !== null && !saveSuppressed) enqueueSave(value);
   await saveQueue;
-  if (value !== null && !saveSuppressed) {
-    await persistNow(value);
-  }
 }

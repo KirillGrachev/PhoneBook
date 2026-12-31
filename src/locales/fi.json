@@ -100,7 +100,14 @@
     "open": "Avaa yhteystiedot",
     "quit": "Lopeta"
   },
+  "annotations": {
+    "legacyNotice": "Aiemmat suosikit ja paikallisesti syötetyt kentät säilytetään salattuina. Lisää ne uudelleen nykyiseen hakemistoon.",
+    "unavailable": "Paikalliset yhteystiedot eivät ole käytettävissä. Hakemiston kentät ovat edelleen käytettävissä.",
+    "saveFailed": "Paikallisen muutoksen tallentamista ei voitu vahvistaa.",
+    "retry": "Yritä uudelleen"
+  },
   "sync": {
+    "verificationRequired": "Hakemiston käyttöoikeus on vahvistettava uudelleen.",
     "running": "Synkronoidaan AD:n kanssa…",
     "progress": "Haettuja tietueita: {{count}}",
     "firstRun": "Ensimmäinen Active Directory -synkronointi",

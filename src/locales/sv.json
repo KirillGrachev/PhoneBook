@@ -100,7 +100,14 @@
     "open": "Öppna kontakter",
     "quit": "Avsluta"
   },
+  "annotations": {
+    "legacyNotice": "Tidigare favoriter och lokalt angivna fält sparas krypterat. Lägg till dem igen för den aktuella katalogen.",
+    "unavailable": "Lokala kontaktuppgifter är inte tillgängliga. Katalogens fält är fortfarande tillgängliga.",
+    "saveFailed": "Den lokala ändringen kunde inte bekräftas som sparad.",
+    "retry": "Försök igen"
+  },
   "sync": {
+    "verificationRequired": "Åtkomsten till katalogen måste bekräftas på nytt.",
     "running": "Synkroniserar med AD…",
     "progress": "Hämtade poster: {{count}}",
     "firstRun": "Första Active Directory-synkroniseringen",

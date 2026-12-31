@@ -100,7 +100,14 @@
     "open": "Otvoriť kontakty",
     "quit": "Ukončiť"
   },
+  "annotations": {
+    "legacyNotice": "Predchádzajúce obľúbené kontakty a lokálne zadané polia zostávajú šifrovane uložené. Pridajte ich znova pre aktuálny adresár.",
+    "unavailable": "Lokálne kontaktné údaje nie sú dostupné. Polia adresára zostávajú dostupné.",
+    "saveFailed": "Uloženie lokálnej zmeny sa nepodarilo potvrdiť.",
+    "retry": "Skúsiť znova"
+  },
   "sync": {
+    "verificationRequired": "Prístup k adresáru je potrebné znova overiť.",
     "running": "Synchronizácia s AD…",
     "progress": "Načítané záznamy: {{count}}",
     "firstRun": "Prvá synchronizácia Active Directory",

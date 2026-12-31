@@ -117,7 +117,13 @@ export function SettingsTransferView() {
         }
       }
 
-      useAppStore.setState(buildConfigPatch(config));
+      const patch = buildConfigPatch(config);
+      if (isTauri()) {
+        // Imported GUID-only values have no verified native owner; never adopt them.
+        patch.emailOverrides = {};
+        patch.savedContactIds = [];
+      }
+      useAppStore.setState(patch);
       flushConfigSave();
       invalidateDirectory();
       toast.success(t('settings.transferImported'), { description: t('settings.transferImportedNote') });

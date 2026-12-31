@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { Edit, MailWarning } from '@/components/icons';
@@ -16,6 +16,8 @@ interface ContactFieldPromptModalProps {
   initialValue?: string;
   /** The value currently supplied by Active Directory, if any. */
   directoryValue?: string;
+  allowRemember?: boolean;
+  busy?: boolean;
   onCancel: () => void;
   onReset?: () => void;
   onSubmit: (value: string, remember: boolean) => void;
@@ -35,6 +37,8 @@ export function ContactFieldPromptModal({
   field,
   initialValue,
   directoryValue,
+  allowRemember = true,
+  busy = false,
   onCancel,
   onReset,
   onSubmit,
@@ -45,30 +49,43 @@ export function ContactFieldPromptModal({
   const [value, setValue] = useState(initialValue ?? '');
   const [remember, setRemember] = useState(true);
   const [invalid, setInvalid] = useState(false);
+  const lastField = useRef<ContactField | null>(null);
+  const edited = useRef(false);
   const fieldLabel = t(field);
 
   useEffect(() => {
-    if (isOpen) {
-      setValue(initialValue ?? '');
-      setRemember(true);
+    if (!isOpen) {
+      lastField.current = null;
+      edited.current = false;
+      return;
+    }
+    if (lastField.current !== field) {
+      lastField.current = field;
+      edited.current = false;
+      setRemember(allowRemember);
       setInvalid(false);
     }
-  }, [isOpen, initialValue, field]);
+    // Never replace a draft explicitly entered by the user with a late
+    // annotation response. An unedited prefill is removed on proof failure.
+    if (!edited.current) setValue(allowRemember ? (initialValue ?? '') : '');
+    if (!allowRemember) setRemember(false);
+  }, [isOpen, initialValue, field, allowRemember]);
 
   useEffect(() => {
     if (!isOpen) {
       return;
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !busy) {
         onCancel();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, onCancel]);
+  }, [isOpen, onCancel, busy]);
 
   const submit = () => {
+    if (busy || (!isEmail && !allowRemember)) return;
     const next = value.trim();
     if (!next) {
       setInvalid(true);
@@ -82,7 +99,7 @@ export function ContactFieldPromptModal({
       setInvalid(true);
       return;
     }
-    onSubmit(next, isEmail ? remember : true);
+    onSubmit(next, allowRemember && (isEmail ? remember : true));
   };
 
   if (typeof document === 'undefined') {
@@ -102,7 +119,7 @@ export function ContactFieldPromptModal({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={onCancel}
+              onClick={busy ? undefined : onCancel}
               className="absolute inset-0 bg-black/40 backdrop-blur-sm"
             />
             <motion.div
@@ -132,7 +149,9 @@ export function ContactFieldPromptModal({
                 <input
                   type={isEmail ? 'email' : isPhone ? 'tel' : 'text'}
                   value={value}
+                  disabled={busy}
                   onChange={(event) => {
+                    edited.current = true;
                     setValue(event.target.value);
                     setInvalid(false);
                   }}
@@ -166,17 +185,23 @@ export function ContactFieldPromptModal({
                 </span>
               )}
 
-              {isEmail && (
+              {isEmail && allowRemember && (
                 <label className="flex items-center justify-between gap-3 cursor-pointer">
                   <span className="text-[14px] font-semibold text-foreground">{t('emailPrompt.remember')}</span>
-                  <Switch checked={remember} onChange={setRemember} ariaLabel={t('emailPrompt.remember')} />
+                  <Switch
+                    disabled={busy}
+                    checked={remember}
+                    onChange={setRemember}
+                    ariaLabel={t('emailPrompt.remember')}
+                  />
                 </label>
               )}
 
-              {initialValue && onReset && (
+              {initialValue && onReset && allowRemember && (
                 <button
                   type="button"
                   onClick={onReset}
+                  disabled={busy}
                   className="self-start text-[13px] font-semibold text-primary hover:underline cursor-pointer"
                 >
                   {directoryValue
@@ -189,6 +214,7 @@ export function ContactFieldPromptModal({
                 <button
                   type="button"
                   onClick={onCancel}
+                  disabled={busy}
                   className="px-5 py-2.5 rounded-[12px] text-[14px] font-bold text-foreground/70 hover:bg-input transition-all border border-border bg-surface cursor-pointer"
                 >
                   {t('action.cancelBtn')}
@@ -196,6 +222,8 @@ export function ContactFieldPromptModal({
                 <button
                   type="button"
                   onClick={submit}
+                  disabled={busy || (!isEmail && !allowRemember)}
+                  aria-busy={busy}
                   className="px-5 py-2.5 rounded-[12px] text-[14px] font-bold text-white bg-primary hover:bg-primary-hover transition-all cursor-pointer"
                 >
                   {isEmail ? t('emailPrompt.submit') : t('contactFieldPrompt.submit')}

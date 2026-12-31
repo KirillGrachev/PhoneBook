@@ -86,6 +86,11 @@ pub fn run() {
             );
 
             let state = AppState::init(config_dir)?;
+            let visibility_app = app.handle().clone();
+            state.db.set_visibility_listener(move |visibility| {
+                use tauri::Emitter;
+                let _ = visibility_app.emit("directory-visibility", visibility);
+            });
             app.manage(state);
 
             init_tray(app)?;
@@ -125,6 +130,10 @@ pub fn run() {
             commands::config::export_config_file,
             commands::config::parse_config_file,
             commands::config::test_ldap_connection,
+            commands::contacts::get_directory_visibility,
+            commands::contacts::get_contact_annotation,
+            commands::contacts::set_contact_annotation,
+            commands::contacts::get_visible_favorites,
             commands::contacts::search_contacts,
             commands::contacts::get_contact,
             commands::contacts::get_contact_photo,
@@ -137,6 +146,7 @@ pub fn run() {
             commands::vcard::generate_vcard,
             commands::system::update_tray_menu,
             commands::system::open_external,
+            commands::system::open_contact_external,
             commands::system::open_devtools,
             commands::system::dev_log,
             commands::system::frontend_log,

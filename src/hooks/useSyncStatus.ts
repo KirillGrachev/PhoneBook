@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { isTauri } from '@/api/backend';
 import { syncApi } from '@/api/directory';
 import { onSyncEvent } from '@/api/events';
+import { currentDirectorySnapshot, guardDirectoryResult, useDirectoryVisibility } from '@/api/directoryVisibility';
 import type { OrgSyncStateDto } from '@/api/contracts';
 import { personNameForLanguage } from '@/lib/transliteration';
 import { translateBackendError } from '@/lib/errors';
@@ -28,6 +29,9 @@ const SYNC_TOAST_ID = 'sync-status-toast';
 export const DIRECTORY_QUERY_KEYS = [
   ['contacts'],
   ['contact'],
+  ['contact-photo'],
+  ['contact-annotation'],
+  ['visible-favorites'],
   ['organizations'],
   ['contacts-count'],
   ['sync-status'],
@@ -43,20 +47,26 @@ export const DIRECTORY_QUERY_KEYS = [
 export function useSyncStatus(): SyncState {
   const queryClient = useQueryClient();
   const testMode = useAppStore((state) => state.testMode);
-  const enabled = isTauri() && !testMode;
+  const visibility = useDirectoryVisibility(testMode);
+  const enabled = isTauri() && !testMode && visibility.available;
 
   const { t, i18n } = useTranslation();
   const { data: status } = useQuery({
-    queryKey: ['sync-status'],
-    queryFn: () => syncApi.status(),
+    queryKey: ['sync-status', visibility.generation],
+    queryFn: async () => {
+      const status = await guardDirectoryResult(syncApi.status, visibility);
+      if (status.visibilityEpoch !== visibility.epoch) throw new Error('Directory visibility changed');
+      return status;
+    },
     enabled,
     staleTime: 30_000,
     refetchOnMount: 'always',
   });
 
-  const [live, setLive] = useState<{ running: boolean; fetched: number }>({
+  const [live, setLive] = useState<{ running: boolean; fetched: number; generation: number }>({
     running: false,
     fetched: 0,
+    generation: -1,
   });
 
   // The first run (empty cache) shows a full-screen synchronization screen —
@@ -72,16 +82,17 @@ export function useSyncStatus(): SyncState {
       return;
     }
     return onSyncEvent((event) => {
+      if (!currentDirectorySnapshot(visibility) || event.visibilityEpoch !== visibility.epoch) return;
       switch (event.state) {
         case 'started':
-          setLive((prev) => ({ ...prev, running: true, fetched: 0 }));
+          setLive((prev) => ({ ...prev, generation: visibility.generation, running: true, fetched: 0 }));
           toastsEnabledRef.current = countRef.current > 0;
           if (toastsEnabledRef.current) {
             toast.loading(t('sync.running'), { id: SYNC_TOAST_ID, duration: Infinity });
           }
           break;
         case 'progress':
-          setLive((prev) => ({ ...prev, fetched: event.fetched ?? prev.fetched }));
+          setLive((prev) => ({ ...prev, generation: visibility.generation, fetched: event.fetched ?? prev.fetched }));
           if (toastsEnabledRef.current) {
             toast.loading(t('sync.progress', { count: event.fetched ?? 0 }), {
               id: SYNC_TOAST_ID,
@@ -105,7 +116,7 @@ export function useSyncStatus(): SyncState {
           });
           break;
         case 'finished':
-          setLive((prev) => ({ ...prev, fetched: event.count ?? prev.fetched }));
+          setLive((prev) => ({ ...prev, generation: visibility.generation, fetched: event.count ?? prev.fetched }));
           if (toastsEnabledRef.current) {
             // The organization name comes from AD in Russian. In the English
             // locale we show it using the same transliteration rules as
@@ -118,7 +129,7 @@ export function useSyncStatus(): SyncState {
           }
           break;
         case 'runFinished':
-          setLive((prev) => ({ ...prev, running: false, fetched: 0 }));
+          setLive((prev) => ({ ...prev, generation: visibility.generation, running: false, fetched: 0 }));
           toast.dismiss(SYNC_TOAST_ID);
           for (const key of DIRECTORY_QUERY_KEYS) {
             void queryClient.invalidateQueries({ queryKey: [...key] });
@@ -126,10 +137,14 @@ export function useSyncStatus(): SyncState {
           break;
       }
     });
-  }, [enabled, queryClient, t, i18n.language]);
+  }, [enabled, queryClient, t, i18n.language, visibility]);
 
-  const organizations = useMemo(() => status?.organizations ?? [], [status]);
-  const running = enabled && (live.running || (status?.running ?? false));
+  const organizations = useMemo(
+    () => (enabled && status && status.visibilityEpoch === visibility.epoch ? status.organizations : []),
+    [enabled, status, visibility.epoch],
+  );
+  const currentLive = live.generation === visibility.generation ? live : { running: false, fetched: 0 };
+  const running = enabled && (currentLive.running || (status?.running ?? false));
 
-  return { running, fetched: live.fetched, organizations };
+  return { running, fetched: enabled ? currentLive.fetched : 0, organizations };
 }

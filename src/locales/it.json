@@ -100,7 +100,14 @@
     "open": "Apri contatti",
     "quit": "Esci"
   },
+  "annotations": {
+    "legacyNotice": "I preferiti precedenti e i campi inseriti localmente restano cifrati. Aggiungili di nuovo alla rubrica attuale.",
+    "unavailable": "I dati locali dei contatti non sono disponibili. I campi della rubrica restano disponibili.",
+    "saveFailed": "Impossibile confermare il salvataggio della modifica locale.",
+    "retry": "Riprova"
+  },
   "sync": {
+    "verificationRequired": "È necessario verificare nuovamente l’accesso alla rubrica.",
     "running": "Sincronizzazione con AD…",
     "progress": "Record recuperati: {{count}}",
     "firstRun": "Prima sincronizzazione di Active Directory",

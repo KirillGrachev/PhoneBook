@@ -16,6 +16,26 @@ use crate::state::AppState;
 
 use super::run_blocking;
 
+/// Initial/current visibility epoch for frontend query quarantine. No
+/// credential, source identifier or private owner token crosses IPC.
+#[tauri::command]
+pub fn get_directory_visibility(
+    state: State<'_, AppState>,
+) -> crate::services::db::DirectoryVisibility {
+    state.db.directory_visibility()
+}
+
+async fn visible_result<T: Send + 'static>(
+    db: Db,
+    job: impl FnOnce(&Db) -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    let epoch = db.visibility_epoch()?;
+    let read_db = db.clone();
+    let result = run_blocking(move || job(&read_db)).await?;
+    db.check_visibility_epoch(epoch)?;
+    Ok(result)
+}
+
 /// Contact search/browse.
 ///
 /// The whole request contract is described by [`SearchParams`] (deserialized from
@@ -44,7 +64,7 @@ pub async fn search_contacts(
     params: SearchParams,
 ) -> Result<SearchPage, AppError> {
     let db = state.db.clone();
-    run_blocking(move || search_directory(&db, params)).await
+    visible_result(db, move |db| search_directory(db, params)).await
 }
 
 fn search_directory(db: &Db, mut params: SearchParams) -> Result<SearchPage, AppError> {
@@ -67,7 +87,7 @@ fn search_directory(db: &Db, mut params: SearchParams) -> Result<SearchPage, App
 #[tauri::command]
 pub async fn get_contact(state: State<'_, AppState>, id: String) -> Result<Employee, AppError> {
     let db = state.db.clone();
-    run_blocking(move || db.get_by_id(&id)).await
+    visible_result(db, move |db| db.get_by_id(&id)).await
 }
 
 /// Avatar of a contact as a `data:` URL, or `null` when there is no photo.
@@ -80,7 +100,7 @@ pub async fn get_contact_photo(
     id: String,
 ) -> Result<Option<String>, AppError> {
     let db = state.db.clone();
-    run_blocking(move || {
+    visible_result(db, move |db| {
         let bytes = db.get_photo(&id)?;
         Ok(bytes.as_ref().and_then(|b| encode_contact_photo(b)))
     })
@@ -119,14 +139,14 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 #[tauri::command]
 pub async fn list_organizations(state: State<'_, AppState>) -> Result<Vec<String>, AppError> {
     let db = state.db.clone();
-    run_blocking(move || db.list_organizations()).await
+    visible_result(db, Db::list_organizations).await
 }
 
 /// Total number of contacts in the cache (first-run UX).
 #[tauri::command]
 pub async fn count_contacts(state: State<'_, AppState>) -> Result<u64, AppError> {
     let db = state.db.clone();
-    run_blocking(move || db.count()).await
+    visible_result(db, Db::count).await
 }
 
 /// Account duplicate preview: how many clusters and records the cleanup will remove
@@ -136,14 +156,94 @@ pub async fn preview_duplicate_contacts(
     state: State<'_, AppState>,
 ) -> Result<DuplicatesPreview, AppError> {
     let db = state.db.clone();
-    run_blocking(move || db.duplicates_preview()).await
+    visible_result(db, Db::duplicates_preview).await
 }
 
-/// Duplicate cleanup: returns the number of deleted records.
+pub(super) fn parse_visibility_epoch(value: &str) -> Result<u64, AppError> {
+    if value.is_empty() || value.len() > 20 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(AppError::Validation("Invalid directory visibility".into()));
+    }
+    let epoch = value
+        .parse::<u64>()
+        .map_err(|_| AppError::Validation("Invalid directory visibility".into()))?;
+    if epoch.to_string() != value {
+        return Err(AppError::Validation("Invalid directory visibility".into()));
+    }
+    Ok(epoch)
+}
+
+fn deduplicate_at_visibility(
+    dir: &std::path::Path,
+    db: &Db,
+    epoch: u64,
+) -> Result<usize, AppError> {
+    // The preview epoch is checked under the config -> DB ordering, not
+    // replaced with the epoch of an unrelated directory at IPC admission.
+    crate::services::config::ConfigStore::with_current_directory_view(dir, db, epoch, || {
+        db.deduplicate()
+    })
+}
+
+/// Local annotation requests do not accept or return a private owner token.
 #[tauri::command]
-pub async fn deduplicate_contacts(state: State<'_, AppState>) -> Result<usize, AppError> {
+pub async fn get_contact_annotation(
+    id: String,
+    visibility_epoch: String,
+    state: State<'_, AppState>,
+) -> Result<crate::services::config::annotations::ContactAnnotation, AppError> {
+    let epoch = parse_visibility_epoch(&visibility_epoch)?;
+    let dir = state.config_dir.clone();
     let db = state.db.clone();
-    run_blocking(move || db.deduplicate()).await
+    run_blocking(move || {
+        crate::services::config::ConfigStore::contact_annotation(&dir, &db, epoch, &id, None)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_contact_annotation(
+    id: String,
+    visibility_epoch: String,
+    change: crate::services::config::annotations::AnnotationChange,
+    state: State<'_, AppState>,
+) -> Result<crate::services::config::annotations::ContactAnnotation, AppError> {
+    let epoch = parse_visibility_epoch(&visibility_epoch)?;
+    let dir = state.config_dir.clone();
+    let db = state.db.clone();
+    run_blocking(move || {
+        crate::services::config::ConfigStore::contact_annotation(
+            &dir,
+            &db,
+            epoch,
+            &id,
+            Some(change),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_visible_favorites(
+    visibility_epoch: String,
+    state: State<'_, AppState>,
+) -> Result<crate::services::config::annotations::VisibleFavorites, AppError> {
+    let epoch = parse_visibility_epoch(&visibility_epoch)?;
+    let dir = state.config_dir.clone();
+    let db = state.db.clone();
+    run_blocking(move || crate::services::config::ConfigStore::visible_favorites(&dir, &db, epoch))
+        .await
+}
+
+/// Duplicate cleanup for the directory epoch confirmed by the user.
+#[tauri::command]
+pub async fn deduplicate_contacts(
+    visibility_epoch: String,
+    state: State<'_, AppState>,
+) -> Result<usize, AppError> {
+    let epoch = parse_visibility_epoch(&visibility_epoch)?;
+    let db = state.db.clone();
+    let dir = state.config_dir.clone();
+    run_blocking(move || deduplicate_at_visibility(&dir, &db, epoch)).await
 }
 
 #[cfg(test)]
@@ -179,6 +279,46 @@ mod tests {
             tokens: crate::services::tokens::initials_tokens(name).join(" "),
             photo: None,
         }
+    }
+
+    #[test]
+    fn visibility_epoch_accepts_only_canonical_u64() {
+        assert_eq!(parse_visibility_epoch("0").unwrap(), 0);
+        assert_eq!(
+            parse_visibility_epoch("18446744073709551615").unwrap(),
+            u64::MAX
+        );
+        for invalid in ["", "+1", "-1", "01", " 1", "18446744073709551616", "1.0"] {
+            assert!(parse_visibility_epoch(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn duplicate_confirmation_for_retired_epoch_cannot_mutate_current_directory() {
+        let db = Db::open_in_memory().unwrap();
+        let mut a = demo_record("a", "Synthetic Person", "Demo", "Support");
+        let mut b = demo_record("b", "Synthetic Person", "Demo", "Support");
+        a.email = Some("same@example.invalid".into());
+        b.email = a.email.clone();
+        db.replace_org_users("Demo", &[a, b]).unwrap();
+        db.replace_org_users("Other", &[demo_record("c", "Other Person", "Other", "IT")])
+            .unwrap();
+        assert_eq!(db.duplicates_preview().unwrap().removable, 1);
+        let before = db.visibility_epoch().unwrap();
+        db.hide_directory_sources(&["Other"]).unwrap();
+        let current = db.visibility_epoch().unwrap();
+        assert_ne!(before, current);
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("phonebook-epoch-{}", u128::from_le_bytes(random)));
+        // Absent synthetic configuration: defaults only, no keyring or disk writes.
+        assert!(!dir.exists());
+        assert!(deduplicate_at_visibility(&dir, &db, before).is_err());
+        assert_eq!(db.duplicates_preview().unwrap().removable, 1);
+        assert_eq!(deduplicate_at_visibility(&dir, &db, current).unwrap(), 1);
+        assert_eq!(db.duplicates_preview().unwrap().removable, 0);
+        assert!(!dir.exists());
     }
 
     #[test]

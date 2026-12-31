@@ -18,9 +18,13 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
+use crate::services::db::{Db, DisplayOwner, UserRecord};
+use crate::services::directory_cursor::DirectoryCommit;
 
 use super::crypto;
+use super::evidence::{EvidenceProvider, LocalObservation, SessionEvidence, SystemEvidence};
 use super::model::{AppConfig, LdapOrgConfig, LdapOrgInput, SaveConfigRequest};
+use super::ownership::{Identity, Ledger, Marker, Owner};
 use super::validate::{
     normalize_language, normalize_theme, resolve_enterprise_group_id, validate_org_groups,
     validate_orgs,
@@ -42,10 +46,30 @@ pub(crate) struct SyncConnection {
     pub(crate) connection: LdapOrgConfig,
     revision: u64,
     pub(crate) cursor_owner: [u8; 16],
+    display: Option<RuntimeDisplay>,
+}
+
+#[derive(Clone)]
+struct RuntimeDisplay {
+    owner: DisplayOwner,
+    principal: Option<[u8; 32]>,
+    local: SessionEvidence,
+}
+
+/// Private continuity captured under the same lock as the effective config.
+/// The password is moved to the LDAP operation, then dropped before SQL.
+pub(crate) struct DisplayAttempt {
+    pub(crate) password: Option<Zeroizing<String>>,
+    pub(crate) expected_principal: Option<[u8; 32]>,
+    pub(crate) visible_owner: bool,
+    pub(crate) reusable_auth: bool,
+    pub(crate) visibility_epoch: u64,
+    local: SessionEvidence,
 }
 
 struct DirectorySyncState {
     test_mode: bool,
+    external_digest: [u8; 32],
     connections: HashMap<String, SyncConnection>,
 }
 
@@ -53,6 +77,7 @@ struct DirectorySyncState {
 struct SyncRevisions {
     next_revision: u64,
     directories: HashMap<PathBuf, DirectorySyncState>,
+    databases: HashMap<PathBuf, Db>,
 }
 
 impl SyncRevisions {
@@ -74,9 +99,9 @@ impl SyncRevisions {
                 .filter(|state| state.test_mode == config.test_mode)
                 .and_then(|state| state.connections.get(&connection.organization))
                 .filter(|saved| same_connection(&saved.connection, connection));
-            let (revision, cursor_owner) = match known {
-                Some(saved) => (saved.revision, saved.cursor_owner),
-                None => (Self::next_id(&mut next)?, new_cursor_owner()?),
+            let (revision, cursor_owner, display) = match known {
+                Some(saved) => (saved.revision, saved.cursor_owner, saved.display.clone()),
+                None => (Self::next_id(&mut next)?, new_cursor_owner()?, None),
             };
             if connections
                 .insert(
@@ -85,6 +110,7 @@ impl SyncRevisions {
                         connection: connection.clone(),
                         revision,
                         cursor_owner,
+                        display,
                     },
                 )
                 .is_some()
@@ -95,6 +121,7 @@ impl SyncRevisions {
         Ok((
             DirectorySyncState {
                 test_mode: config.test_mode,
+                external_digest: ConfigStore::external_config_digest(config),
                 connections,
             },
             next,
@@ -110,6 +137,10 @@ impl SyncRevisions {
     fn observe(&mut self, dir: &Path, config: &AppConfig) -> Result<(), AppError> {
         match self.plan(dir, config) {
             Ok(plan) => {
+                if let Err(error) = self.hide_changed(dir, &plan.0) {
+                    self.invalidate(dir);
+                    return Err(error);
+                }
                 self.install(dir, plan);
                 Ok(())
             }
@@ -122,8 +153,59 @@ impl SyncRevisions {
         }
     }
 
+    fn hide_changed(&self, dir: &Path, next: &DirectorySyncState) -> Result<(), AppError> {
+        if let (Some(db), Some(previous)) = (self.databases.get(dir), self.directories.get(dir)) {
+            let removed: Vec<_> = previous
+                .connections
+                .iter()
+                .filter(|(name, old)| {
+                    next.connections
+                        .get(*name)
+                        .is_none_or(|new| new.revision != old.revision)
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            db.hide_directory_sources(&removed)?;
+            if previous.external_digest != next.external_digest {
+                db.retire_external_annotations()?;
+                db.hide_external_cache()?;
+            }
+        }
+        Ok(())
+    }
+
     fn invalidate(&mut self, dir: &Path) {
+        // An unreadable/ambiguous observation is a global privacy boundary.
+        // On SQL failure Db remains blocked; never implicitly unhide.
+        if let Some(db) = self.databases.get(dir) {
+            let _ = db.hide_all_directory_sources();
+            let _ = db.retire_external_annotations();
+        }
         self.directories.remove(dir);
+    }
+
+    fn display(&self, dir: &Path, source: &str) -> Option<&RuntimeDisplay> {
+        self.directories
+            .get(dir)?
+            .connections
+            .get(source)?
+            .display
+            .as_ref()
+    }
+
+    fn set_display(
+        &mut self,
+        dir: &Path,
+        source: &str,
+        display: Option<RuntimeDisplay>,
+    ) -> Result<(), AppError> {
+        let saved = self
+            .directories
+            .get_mut(dir)
+            .and_then(|state| state.connections.get_mut(source))
+            .ok_or_else(|| AppError::Config("LDAP connection identity changed".into()))?;
+        saved.display = display;
+        Ok(())
     }
 
     fn current(&self, dir: &Path, requested: &SyncConnection) -> bool {
@@ -149,6 +231,9 @@ impl SyncRevisions {
     ) -> Result<T, AppError> {
         self.observe(dir, config)?;
         if requires_password(connection) {
+            if let Some(db) = self.databases.get(dir) {
+                db.hide_directory_source(&connection.organization)?;
+            }
             let saved = self
                 .directories
                 .get_mut(dir)
@@ -160,6 +245,7 @@ impl SyncRevisions {
             let owner = new_cursor_owner()?;
             saved.revision = Self::next_id(&mut self.next_revision)?;
             saved.cursor_owner = owner;
+            saved.display = None;
         }
         mutate()
     }
@@ -320,6 +406,13 @@ impl ConfigStore {
         let path = Self::config_path(dir);
         let previous = Self::load_from_disk(&path).inspect_err(|_| revisions.invalidate(dir))?;
 
+        // Old GUID-only annotation values are retained in the encrypted config,
+        // never reassigned by an untrusted renderer or imported settings file.
+        if !request.saved_contact_ids.is_empty() || !request.email_overrides.is_empty() {
+            return Err(AppError::Validation(
+                "Legacy contact annotations cannot be reassigned".into(),
+            ));
+        }
         let ldap_configs = validate_orgs(request.ldap_configs)?;
         let org_groups = validate_org_groups(request.org_groups)?;
         let enterprise_group_id =
@@ -337,7 +430,7 @@ impl ConfigStore {
             theme: normalize_theme(&request.theme),
             language: normalize_language(&request.language),
             global_mode: request.global_mode,
-            saved_contact_ids: request.saved_contact_ids,
+            saved_contact_ids: previous.saved_contact_ids.clone(),
             ldap_configs,
             test_mode: request.test_mode,
             animations_enabled: request.animations_enabled,
@@ -346,7 +439,7 @@ impl ConfigStore {
             ldap_connect_timeout_secs: request.ldap_connect_timeout_secs.clamp(1, 300),
             ldap_operation_timeout_secs: request.ldap_operation_timeout_secs.clamp(1, 300),
             hide_empty_contacts: request.hide_empty_contacts,
-            email_overrides: request.email_overrides,
+            email_overrides: previous.email_overrides.clone(),
             org_groups,
             enterprise_group_id,
             external_phonebook_path: external_phonebook_paths.first().cloned(),
@@ -374,7 +467,26 @@ impl ConfigStore {
         // If it cannot be observed unambiguously, discard its old tokens.
         let _ = revisions.observe(dir, &previous_effective);
         let plan = revisions.plan(dir, &config)?;
-        Self::write_atomic(&path, &config)?;
+        // The atomic config write is also the durable revocation barrier. If
+        // ledger storage is unavailable, an A→B→A change still cannot restore
+        // its old marker. Preferences alone preserve existing ownership.
+        let marker = if same_directory_connections(&previous_effective, &config) {
+            Self::ownership_marker(&path)
+        } else {
+            Some(Marker::fresh()?)
+        };
+        let carry = marker
+            .filter(|_| !same_directory_connections(&previous_effective, &config))
+            .and_then(|new_marker| {
+                Self::carry_ledger(dir, &previous_effective, &config, new_marker, None)
+            });
+        revisions.hide_changed(dir, &plan.0)?;
+        Self::write_atomic_with_marker(&path, &config, marker)?;
+        if let Some((ledger, key)) = carry {
+            // Failure leaves the previous marker invalid, never old proof
+            // reauthorized. Legitimate config saves do not depend on a sidecar.
+            let _ = ledger.write(dir, &key);
+        }
         revisions.install(dir, plan);
 
         // Only after the config is committed, discard credentials tied to
@@ -391,6 +503,632 @@ impl ConfigStore {
         Self::attach_password_flags(&mut config);
 
         Ok(config)
+    }
+
+    fn carry_ledger(
+        dir: &Path,
+        previous: &AppConfig,
+        next: &AppConfig,
+        marker: Marker,
+        excluded: Option<Identity>,
+    ) -> Option<(Ledger, Zeroizing<[u8; 32]>)> {
+        let path = Self::config_path(dir);
+        let old_marker = Self::ownership_marker(&path)?;
+        let key = crypto::config_key(&path).ok()?;
+        let mut ledger = Ledger::read(dir, old_marker, directory_scope(previous), &key).ok()?;
+        let next_sources: HashSet<[u8; 32]> = next
+            .ldap_configs
+            .iter()
+            .map(|connection| *source_identity(connection).bytes())
+            .collect();
+        ledger.rebind(marker, directory_scope(next), |identity| {
+            !previous.test_mode
+                && !next.test_mode
+                && Some(identity) != excluded
+                && next_sources.contains(identity.bytes())
+        });
+        Some((ledger, key))
+    }
+
+    /// The caller holds CONFIG_CREDENTIAL_LOCK. Atomic marker replacement
+    /// makes old ledger unusable even if carrying unrelated entries fails.
+    fn revoke_credential_with_ledger(
+        dir: &Path,
+        config: &AppConfig,
+        connection: &LdapOrgConfig,
+    ) -> Result<(), AppError> {
+        let path = Self::config_path(dir);
+        let disk = Self::load_from_disk(&path)?;
+        let marker = Marker::fresh()?;
+        let carry = Self::carry_ledger(
+            dir,
+            config,
+            config,
+            marker,
+            Some(source_identity(connection)),
+        );
+        Self::write_atomic_with_marker(&path, &disk, Some(marker))?;
+        if let Some((ledger, key)) = carry {
+            let _ = ledger.write(dir, &key);
+        }
+        Ok(())
+    }
+
+    fn retire_observed(
+        revisions: &mut SyncRevisions,
+        dir: &Path,
+        db: &Db,
+        config: &AppConfig,
+        connection: &LdapOrgConfig,
+    ) -> Result<(), AppError> {
+        revisions.set_display(dir, &connection.organization, None)?;
+        // Hide first, then persist both revocation boundaries. Either durable
+        // barrier is sufficient to reject the old token at restart.
+        db.hide_directory_source(&connection.organization)?;
+        let marker = Self::revoke_credential_with_ledger(dir, config, connection);
+        let retired = db.retire_display_owner(&connection.organization);
+        if marker.is_err() && retired.is_err() {
+            // Runtime rows are already hidden. If storage cannot retain
+            // either revocation, no cross-restart guarantee is possible
+            // for an externally changed credential that later reverts.
+            return Err(AppError::Config(
+                "Could not persist directory ownership revocation".into(),
+            ));
+        }
+        // A failed native visibility operation must not be silently ignored.
+        retired
+    }
+
+    /// Register the actual shared cache before any IPC can read it. Runtime
+    /// flags were cleared by Db::open; only matching durable ledger evidence
+    /// is permitted to reveal existing rows.
+    pub(crate) fn initialize_directory_ownership(dir: &Path, db: &Db) -> Result<(), AppError> {
+        let result = Self::initialize_directory_ownership_with(dir, db, &SystemEvidence);
+        if result.is_err() {
+            if let Ok(mut revisions) = CONFIG_CREDENTIAL_LOCK.lock() {
+                revisions.invalidate(dir);
+            } else {
+                // Initialization precedes AppState/IPC exposure. If the
+                // configuration mutex itself is poisoned, fail closed before
+                // exposing any native read handle rather than trusting rows.
+                let _ = db.hide_all_directory_sources();
+            }
+        }
+        result
+    }
+
+    fn initialize_directory_ownership_with(
+        dir: &Path,
+        db: &Db,
+        provider: &impl EvidenceProvider,
+    ) -> Result<(), AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        revisions.databases.insert(dir.to_path_buf(), db.clone());
+        db.reset_directory_visibility_for_startup()?;
+        revisions.directories.remove(dir);
+        let config = Self::load_effective(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        db.retire_unverified_external_annotations(&Self::external_config_digest(&config))?;
+        // Unfiltered cache restoration is independent of LDAP evidence, but
+        // only a complete prior import for the exact enabled scope can show it.
+        if !config.external_hide_ad_duplicates {
+            Self::restore_external_if_configured(db, &config)?;
+        }
+        let path = Self::config_path(dir);
+        let Some(marker) = Self::ownership_marker(&path) else {
+            Self::restore_external_if_configured(db, &config)?;
+            return Ok(());
+        };
+        let Ok(key) = crypto::config_key(&path) else {
+            return Ok(());
+        };
+        let ledger = match Ledger::read(dir, marker, directory_scope(&config), &key) {
+            Ok(ledger) => ledger,
+            Err(_) => {
+                // A missing/corrupt/scope-mismatched sidecar cannot authorize
+                // old rows. Retire old durable tokens without deleting data.
+                let disk = Self::load_from_disk(&path)?;
+                let marker = Marker::fresh().and_then(|new_marker| {
+                    Self::write_atomic_with_marker(&path, &disk, Some(new_marker))
+                });
+                let retired = db.retire_all_display_owners();
+                if marker.is_err() && retired.is_err() {
+                    return Err(AppError::Config(
+                        "Could not persist directory ownership revocation".into(),
+                    ));
+                }
+                return retired;
+            }
+        };
+        if config.test_mode {
+            return Ok(());
+        }
+        let mut invalid = Vec::new();
+        for connection in &config.ldap_configs {
+            let identity = source_identity(connection);
+            let Some(entry) = ledger.get(identity) else {
+                continue;
+            };
+            let observation = LocalObservation::read(provider, connection);
+            let Ok(observation) = observation else {
+                invalid.push(connection);
+                continue;
+            };
+            if !observation.matches_durable(&key, identity, &entry.local) {
+                invalid.push(connection);
+                continue;
+            }
+            let token = entry.token.bytes();
+            let local = SessionEvidence::capture(identity, &observation)?;
+            if db.restore_display_owner(&connection.organization, &token)? {
+                revisions.set_display(
+                    dir,
+                    &connection.organization,
+                    Some(RuntimeDisplay {
+                        owner: DisplayOwner {
+                            token,
+                            durable: true,
+                        },
+                        principal: Some(entry.bound_principal),
+                        local,
+                    }),
+                )?;
+            } else {
+                invalid.push(connection);
+            }
+        }
+        // If a credential changed externally, don't leave old proof available
+        // for an ABA at the next startup. Other verified entries are retained.
+        for connection in invalid {
+            Self::retire_observed(&mut revisions, dir, db, &config, connection)?;
+        }
+        Self::restore_external_if_configured(db, &config)?;
+        Ok(())
+    }
+
+    /// Capture the exact password used for the bind and an in-process verifier,
+    /// together with the prior visible owner. Caller moves password into LDAP.
+    pub(crate) fn prepare_display_attempt(
+        dir: &Path,
+        db: &Db,
+        requested: &SyncConnection,
+    ) -> Result<DisplayAttempt, AppError> {
+        Self::prepare_display_attempt_with(dir, db, requested, &SystemEvidence)
+    }
+
+    fn prepare_display_attempt_with(
+        dir: &Path,
+        db: &Db,
+        requested: &SyncConnection,
+        provider: &impl EvidenceProvider,
+    ) -> Result<DisplayAttempt, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let config = Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        if !revisions.current(dir, requested) {
+            return Err(AppError::Validation("LDAP sync connection changed".into()));
+        }
+        let connection = &requested.connection;
+        let identity = source_identity(connection);
+        let prior = revisions.display(dir, &connection.organization).cloned();
+        let observation = match LocalObservation::read(provider, connection) {
+            Ok(observation) => observation,
+            Err(error) => {
+                if prior.is_some() {
+                    Self::retire_observed(&mut revisions, dir, db, &config, connection)?;
+                }
+                return Err(error);
+            }
+        };
+        let retained = match prior {
+            Some(prior)
+                if prior.local.matches(identity, &observation)
+                    && db.current_display_owner(&connection.organization)? == Some(prior.owner) =>
+            {
+                Some(prior)
+            }
+            Some(_) => {
+                Self::retire_observed(&mut revisions, dir, db, &config, connection)?;
+                None
+            }
+            None => None,
+        };
+        let local = SessionEvidence::capture(identity, &observation)?;
+        let reusable_auth = observation.reusable_auth();
+        Ok(DisplayAttempt {
+            password: observation.into_password(),
+            expected_principal: retained.as_ref().and_then(|value| value.principal),
+            visible_owner: retained.is_some(),
+            reusable_auth,
+            visibility_epoch: db.visibility_epoch()?,
+            local,
+        })
+    }
+
+    /// Called by the same-session LDAP probe before the user selection, and
+    /// again after it. An actually different authority hides old rows first.
+    /// Run this on a blocking worker, never with the configuration lock
+    /// held while waiting for LDAP I/O.
+    pub(crate) fn observe_display_principal(
+        dir: &Path,
+        db: &Db,
+        requested: &SyncConnection,
+        principal: [u8; 32],
+    ) -> Result<bool, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let config = Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        if !revisions.current(dir, requested) {
+            return Err(AppError::Validation("LDAP sync connection changed".into()));
+        }
+        if revisions
+            .display(dir, &requested.connection.organization)
+            .is_some_and(|display| display.principal != Some(principal))
+        {
+            Self::retire_observed(&mut revisions, dir, db, &config, &requested.connection)?;
+        }
+        let visible = db.current_display_owner(&requested.connection.organization)?;
+        Ok(revisions
+            .display(dir, &requested.connection.organization)
+            .is_some_and(|display| {
+                display.principal == Some(principal) && visible == Some(display.owner)
+            }))
+    }
+
+    /// Publish private ledger evidence *before* a durable owner is stored in
+    /// SQLite. If commit fails, mismatching ledger/row tokens cannot recover
+    /// old data. Sidecar/secure-storage failure yields process-only ownership.
+    fn establish_durable_owner(
+        dir: &Path,
+        config: &AppConfig,
+        identity: Identity,
+        token: Marker,
+        principal: [u8; 32],
+        observation: &LocalObservation,
+    ) -> Option<()> {
+        let path = Self::config_path(dir);
+        let key = crypto::config_key(&path).ok()?;
+        let proof = observation.durable_proof(&key, identity)?;
+        let marker = match Self::ownership_marker(&path) {
+            Some(marker) => marker,
+            None => {
+                let disk = Self::load_from_disk(&path).ok()?;
+                let marker = Marker::fresh().ok()?;
+                Self::write_atomic_with_marker(&path, &disk, Some(marker)).ok()?;
+                marker
+            }
+        };
+        let scope = directory_scope(config);
+        let mut ledger =
+            Ledger::read(dir, marker, scope, &key).unwrap_or_else(|_| Ledger::empty(marker, scope));
+        ledger
+            .insert(Owner {
+                source: identity,
+                token,
+                bound_principal: principal,
+                local: proof,
+            })
+            .ok()?;
+        ledger.write(dir, &key).ok()
+    }
+
+    /// Exact config revision and local authentication are rechecked under the
+    /// same lock as the DB transaction. No credential or LDAP I/O crosses the
+    /// network while this lock is held; keyring reads happen on blocking workers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_display_attempt(
+        dir: &Path,
+        db: &Db,
+        requested: &SyncConnection,
+        attempt: &DisplayAttempt,
+        principal: Option<[u8; 32]>,
+        durable_context: bool,
+        records: &[UserRecord],
+        selection: &DirectoryCommit,
+    ) -> Result<Option<(usize, u64)>, AppError> {
+        Self::commit_display_attempt_with(
+            dir,
+            db,
+            requested,
+            attempt,
+            principal,
+            durable_context,
+            records,
+            selection,
+            &SystemEvidence,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_display_attempt_with(
+        dir: &Path,
+        db: &Db,
+        requested: &SyncConnection,
+        attempt: &DisplayAttempt,
+        principal: Option<[u8; 32]>,
+        durable_context: bool,
+        records: &[UserRecord],
+        selection: &DirectoryCommit,
+        provider: &impl EvidenceProvider,
+    ) -> Result<Option<(usize, u64)>, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let config = Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        if !revisions.current(dir, requested) {
+            return Ok(None);
+        }
+        if attempt.password.is_some() {
+            return Err(AppError::Internal(
+                "LDAP bind secret still held at commit".into(),
+            ));
+        }
+        let connection = &requested.connection;
+        let identity = source_identity(connection);
+        let observation = match LocalObservation::read(provider, connection) {
+            Ok(observation) if attempt.local.matches(identity, &observation) => observation,
+            _ => {
+                Self::retire_observed(&mut revisions, dir, db, &config, connection)?;
+                return Err(AppError::Validation(
+                    "LDAP authentication changed during selection".into(),
+                ));
+            }
+        };
+        let current = revisions.display(dir, &connection.organization).cloned();
+        let actual_owner = db.current_display_owner(&connection.organization)?;
+        let same = current.as_ref().filter(|display| {
+            display.principal == principal
+                && display.local.matches(identity, &observation)
+                && actual_owner == Some(display.owner)
+        });
+        let owner = if !selection.full() {
+            // Delta cannot establish or change display ownership.
+            if !durable_context {
+                return Err(AppError::Validation(
+                    "LDAP authentication context unavailable for delta".into(),
+                ));
+            }
+            same.map(|display| display.owner)
+                .ok_or_else(|| AppError::Validation("LDAP display owner changed".into()))?
+        } else {
+            if current.is_some()
+                && (same.is_none()
+                    || (!durable_context
+                        && current
+                            .as_ref()
+                            .is_some_and(|display| display.owner.durable)))
+            {
+                Self::retire_observed(&mut revisions, dir, db, &config, connection)?;
+            }
+            // Even a full selection by the same principal renews local proof
+            // against the authenticated current config marker.
+            let marker = match same.filter(|display| display.owner.durable && durable_context) {
+                Some(display) => Marker::from_bytes(display.owner.token),
+                None => Marker::fresh()?,
+            };
+            let durable = durable_context
+                && principal.is_some_and(|actual| {
+                    Self::establish_durable_owner(
+                        dir,
+                        &config,
+                        identity,
+                        marker,
+                        actual,
+                        &observation,
+                    )
+                    .is_some()
+                });
+            if durable {
+                DisplayOwner {
+                    token: marker.bytes(),
+                    durable: true,
+                }
+            } else if let Some(display) = same.filter(|display| !display.owner.durable) {
+                display.owner
+            } else {
+                // A failed renewal must not make old durable proof reappear.
+                if revisions
+                    .display(dir, &connection.organization)
+                    .is_some_and(|display| display.owner.durable)
+                {
+                    Self::retire_observed(&mut revisions, dir, db, &config, connection)?;
+                }
+                DisplayOwner {
+                    token: Marker::fresh()?.bytes(),
+                    durable: false,
+                }
+            }
+        };
+        let count = db.apply_owned_directory_selection_deferred(
+            &connection.organization,
+            records,
+            selection,
+            owner,
+        )?;
+        revisions.set_display(
+            dir,
+            &connection.organization,
+            Some(RuntimeDisplay {
+                owner,
+                principal,
+                local: attempt.local.clone(),
+            }),
+        )?;
+        Ok(Some((count, db.visibility_epoch()?)))
+    }
+
+    /// A failed network attempt still observes local authentication changes.
+    /// No raw credential is retained, no network is performed under the lock.
+    pub(crate) fn display_attempt_still_current(
+        dir: &Path,
+        db: &Db,
+        requested: &SyncConnection,
+        attempt: &DisplayAttempt,
+    ) -> Result<bool, AppError> {
+        Self::display_attempt_still_current_with(dir, db, requested, attempt, &SystemEvidence)
+    }
+
+    fn display_attempt_still_current_with(
+        dir: &Path,
+        db: &Db,
+        requested: &SyncConnection,
+        attempt: &DisplayAttempt,
+        provider: &impl EvidenceProvider,
+    ) -> Result<bool, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let config = Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        if !revisions.current(dir, requested) {
+            return Ok(false);
+        }
+        let connection = &requested.connection;
+        let identity = source_identity(connection);
+        if LocalObservation::read(provider, connection)
+            .is_ok_and(|value| attempt.local.matches(identity, &value))
+        {
+            return Ok(true);
+        }
+        Self::retire_observed(&mut revisions, dir, db, &config, connection)?;
+        Ok(false)
+    }
+
+    fn restore_external_if_configured(db: &Db, config: &AppConfig) -> Result<(), AppError> {
+        if !config.test_mode
+            && config.external_phonebook_enabled
+            && !config.external_phonebook_paths.is_empty()
+        {
+            db.restore_external_basis(&Self::external_config_digest(config))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn external_config_digest(config: &AppConfig) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"phonebook/external-suppression-config/v1\0");
+        hash.update([
+            config.external_phonebook_enabled as u8,
+            config.external_hide_ad_duplicates as u8,
+            config.test_mode as u8,
+        ]);
+        hash.update((config.external_phonebook_paths.len() as u64).to_le_bytes());
+        for path in &config.external_phonebook_paths {
+            hash.update((path.len() as u64).to_le_bytes());
+            hash.update(path.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    /// The external file read/parse happens before this guard. Commit against
+    /// exact current settings under CONFIG_CREDENTIAL_LOCK, then DB CAS.
+    pub(crate) fn with_current_external_config<T>(
+        dir: &Path,
+        expected: &AppConfig,
+        commit: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let current = Self::load_effective(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &current)?;
+        if current.external_phonebook_enabled != expected.external_phonebook_enabled
+            || current.external_phonebook_paths != expected.external_phonebook_paths
+            || current.external_hide_ad_duplicates != expected.external_hide_ad_duplicates
+            || current.test_mode != expected.test_mode
+        {
+            return Err(AppError::Validation(
+                "External directory configuration changed".into(),
+            ));
+        }
+        commit()
+    }
+
+    pub(crate) fn contact_annotation(
+        dir: &Path,
+        db: &Db,
+        epoch: u64,
+        id: &str,
+        change: Option<super::annotations::AnnotationChange>,
+    ) -> Result<super::annotations::ContactAnnotation, AppError> {
+        use super::annotations::{valid_id, Annotations};
+        if !valid_id(id) {
+            return Err(AppError::Validation("Invalid contact annotation".into()));
+        }
+        Self::with_current_directory_view(dir, db, epoch, || {
+            let owner = db
+                .annotation_owners(&[id])?
+                .get(id)
+                .copied()
+                .ok_or_else(|| AppError::NotFound("Contact annotation unavailable".into()))?;
+            let key = crypto::config_key(&Self::config_path(dir))?;
+            let mut store = Annotations::read(dir, &key)?;
+            let mut value = store.get(owner, id);
+            if let Some(change) = change {
+                value.apply(change)?;
+                store.set(owner, id, value.clone())?;
+                // Ownership is still current immediately before atomic replacement.
+                db.check_visibility_epoch(epoch)?;
+                store.write(dir, &key)?;
+            }
+            db.check_visibility_epoch(epoch)?;
+            Ok(value)
+        })
+    }
+
+    pub(crate) fn visible_favorites(
+        dir: &Path,
+        db: &Db,
+        epoch: u64,
+    ) -> Result<super::annotations::VisibleFavorites, AppError> {
+        use super::annotations::{Annotations, VisibleFavorites};
+        Self::with_current_directory_view(dir, db, epoch, || {
+            let path = Self::config_path(dir);
+            let key = crypto::config_key(&path)?;
+            let store = Annotations::read(dir, &key)?;
+            let legacy = Self::load_from_disk(&path)?;
+            let mut ids: Vec<_> = store.favorite_ids().collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let owners = db.annotation_owners(&ids)?;
+            let ids = ids
+                .into_iter()
+                .filter(|id| {
+                    owners
+                        .get(*id)
+                        .is_some_and(|owner| store.is_favorite(*owner, id))
+                })
+                .map(str::to_owned)
+                .collect();
+            db.check_visibility_epoch(epoch)?;
+            Ok(VisibleFavorites {
+                ids,
+                legacy_retained: !legacy.saved_contact_ids.is_empty()
+                    || !legacy.email_overrides.is_empty(),
+            })
+        })
+    }
+
+    pub(crate) fn with_current_directory_view<T>(
+        dir: &Path,
+        db: &Db,
+        epoch: u64,
+        commit: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let config = Self::load_effective(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        db.check_visibility_epoch(epoch)?;
+        commit()
     }
 
     /// Temporary file name: process id plus a 128-bit CSPRNG suffix (32 hex chars).
@@ -410,7 +1148,41 @@ impl ConfigStore {
         Ok(path.with_file_name(format!(".tmp_{}.{}", std::process::id(), suffix)))
     }
 
+    /// Only authenticated current-format config can carry an ownership marker.
+    /// Missing, unreadable, legacy or downgraded config never authorizes a ledger.
+    fn ownership_marker(path: &Path) -> Option<Marker> {
+        #[derive(serde::Deserialize)]
+        struct PrivateMarker {
+            #[serde(rename = "_directoryOwnerMarker")]
+            marker: Option<Marker>,
+        }
+        let bytes = Self::read_bounded(path).ok()??;
+        if !crypto::is_encrypted(&bytes) {
+            return None;
+        }
+        let key = crypto::config_key(path).ok()?;
+        let plain = Zeroizing::new(crypto::decrypt(&bytes, &key).ok()?);
+        serde_json::from_slice::<PrivateMarker>(&plain).ok()?.marker
+    }
+
+    /// The caller holds CONFIG_CREDENTIAL_LOCK. Persist revocation before a
+    /// mutation that could change the directory authentication identity.
+    #[cfg(test)]
+    fn revoke_before_credential_mutation(dir: &Path) -> Result<(), AppError> {
+        let path = Self::config_path(dir);
+        let disk = Self::load_from_disk(&path)?;
+        Self::write_atomic_with_marker(&path, &disk, Some(Marker::fresh()?))
+    }
+
     fn write_atomic(path: &Path, config: &AppConfig) -> Result<(), AppError> {
+        Self::write_atomic_with_marker(path, config, None)
+    }
+
+    fn write_atomic_with_marker(
+        path: &Path,
+        config: &AppConfig,
+        marker: Option<Marker>,
+    ) -> Result<(), AppError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -423,9 +1195,22 @@ impl ConfigStore {
         for connection in &mut disk.ldap_configs {
             connection.has_password = false;
         }
+        #[derive(serde::Serialize)]
+        struct DiskConfig<'a> {
+            #[serde(flatten)]
+            config: &'a AppConfig,
+            #[serde(
+                rename = "_directoryOwnerMarker",
+                skip_serializing_if = "Option::is_none"
+            )]
+            marker: Option<Marker>,
+        }
         let json = Zeroizing::new(
-            serde_json::to_vec_pretty(&disk)
-                .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))?,
+            serde_json::to_vec_pretty(&DiskConfig {
+                config: &disk,
+                marker,
+            })
+            .map_err(|e| AppError::Internal(format!("сериализация конфигурации: {e}")))?,
         );
         let key = crypto::config_key(path)?;
         let encrypted = crypto::encrypt(&json, &key)?;
@@ -444,7 +1229,7 @@ impl ConfigStore {
             // could yield an empty/partial config.json.
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, path)?;
+            super::ownership::durable_replace(&tmp, path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -522,6 +1307,19 @@ impl ConfigStore {
             .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
         let config = Self::load_effective(dir).inspect_err(|_| revisions.invalidate(dir))?;
         revisions.observe(dir, &config)?;
+        // A previous visibility SQL failure left native reads blocked.
+        // Recover explicitly by hiding *all* directory owners, never by
+        // just clearing the flag or trusting a serialized runtime token.
+        if let Some(db) = revisions.databases.get(dir).cloned() {
+            if db.visibility_epoch().is_err() {
+                db.hide_all_directory_sources()?;
+                if let Some(state) = revisions.directories.get_mut(dir) {
+                    for connection in state.connections.values_mut() {
+                        connection.display = None;
+                    }
+                }
+            }
+        }
         let state = revisions
             .directories
             .get(dir)
@@ -559,13 +1357,7 @@ impl ConfigStore {
         commit().map(Some)
     }
 
-    pub(crate) fn password_for_sync_connection(
-        dir: &Path,
-        requested: &SyncConnection,
-    ) -> Result<Option<Zeroizing<String>>, AppError> {
-        Self::password_for_sync_connection_with(dir, requested, Self::read_password)
-    }
-
+    #[cfg(all(test, not(feature = "embedded-config")))]
     fn password_for_sync_connection_with(
         dir: &Path,
         requested: &SyncConnection,
@@ -609,7 +1401,9 @@ impl ConfigStore {
         Self::read_password(saved)
     }
 
-    fn read_password(saved: &LdapOrgConfig) -> Result<Option<Zeroizing<String>>, AppError> {
+    pub(super) fn read_password(
+        saved: &LdapOrgConfig,
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
         if !requires_password(saved) {
             return Ok(None);
         }
@@ -662,6 +1456,7 @@ impl ConfigStore {
             }
             let entry = Self::entry(saved)?;
             revisions.mutate_credential(dir, &current, saved, || {
+                Self::revoke_credential_with_ledger(dir, &current, saved)?;
                 entry
                     .set_password(&password)
                     .map_err(|_| AppError::Config("Could not save the LDAP password".into()))
@@ -677,7 +1472,12 @@ impl ConfigStore {
                 .find(|saved| saved.organization == organization)
             {
                 let entry = Self::entry(saved)?;
-                revisions.mutate_credential(dir, &current, saved, || Self::delete_entry(entry))?;
+                revisions.mutate_credential(dir, &current, saved, || {
+                    if requires_password(saved) {
+                        Self::revoke_credential_with_ledger(dir, &current, saved)?;
+                    }
+                    Self::delete_entry(entry)
+                })?;
             }
             let legacy = keyring::Entry::new(KEYRING_SERVICE, &format!("ldap:{organization}"))
                 .map_err(|_| AppError::Config("Credential store unavailable".into()))?;
@@ -685,6 +1485,45 @@ impl ConfigStore {
         }
         Ok(())
     }
+}
+
+fn source_identity(connection: &LdapOrgConfig) -> Identity {
+    Identity::of(credential_user(connection).as_bytes())
+}
+
+fn directory_scope(config: &AppConfig) -> [u8; 32] {
+    let mut identities: Vec<_> = config
+        .ldap_configs
+        .iter()
+        .map(|connection| *source_identity(connection).bytes())
+        .collect();
+    identities.sort_unstable();
+    let mut hash = Sha256::new();
+    hash.update(b"phonebook/directory-owner/scope/v1\0");
+    hash.update([config.test_mode as u8]);
+    hash.update((identities.len() as u64).to_le_bytes());
+    for identity in identities {
+        hash.update(identity);
+    }
+    hash.finalize().into()
+}
+
+fn same_directory_connections(previous: &AppConfig, next: &AppConfig) -> bool {
+    if previous.test_mode != next.test_mode
+        || previous.ldap_configs.len() != next.ldap_configs.len()
+    {
+        return false;
+    }
+    let old: HashMap<_, _> = previous
+        .ldap_configs
+        .iter()
+        .map(|connection| (connection.organization.as_str(), connection))
+        .collect();
+    old.len() == previous.ldap_configs.len()
+        && next.ldap_configs.iter().all(|connection| {
+            old.get(connection.organization.as_str())
+                .is_some_and(|saved| same_connection(saved, connection))
+        })
 }
 
 fn requires_password(connection: &LdapOrgConfig) -> bool {
@@ -823,6 +1662,68 @@ fn normalize_external_intervals(
 mod tests {
     use super::*;
 
+    #[test]
+    fn private_revocation_marker_is_encrypted_and_not_in_public_config() {
+        let dir = size_test_dir();
+        let path = ConfigStore::config_path(&dir);
+        let config = AppConfig::default();
+        let first = Marker::fresh().expect("marker");
+        ConfigStore::write_atomic_with_marker(&path, &config, Some(first)).expect("write");
+        assert!(ConfigStore::ownership_marker(&path).is_some_and(|value| value == first));
+        let public = ConfigStore::load_from_disk(&path).expect("load");
+        assert!(!serde_json::to_string(&public)
+            .expect("serialize")
+            .contains("_directoryOwnerMarker"));
+        // Unrelated preferences preserve the marker; changing test mode rotates
+        // it, including a change back. No live credentials are used.
+        let request: SaveConfigRequest =
+            serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
+        ConfigStore::save(&dir, request).expect("preference");
+        #[cfg(not(feature = "embedded-config"))]
+        assert!(ConfigStore::ownership_marker(&path).is_some_and(|value| value == first));
+        let before = ConfigStore::ownership_marker(&path).expect("marker");
+        let request: SaveConfigRequest =
+            serde_json::from_value(serde_json::json!({"testMode":true})).unwrap();
+        ConfigStore::save(&dir, request).expect("test mode");
+        let second = ConfigStore::ownership_marker(&path).expect("marker");
+        #[cfg(not(feature = "embedded-config"))]
+        assert!(before != second);
+        #[cfg(feature = "embedded-config")]
+        assert!(before == second);
+        let request: SaveConfigRequest =
+            serde_json::from_value(serde_json::json!({"testMode":false})).unwrap();
+        ConfigStore::save(&dir, request).expect("test mode off");
+        let third = ConfigStore::ownership_marker(&path).expect("marker");
+        #[cfg(not(feature = "embedded-config"))]
+        assert!(first != third && second != third);
+        #[cfg(feature = "embedded-config")]
+        assert!(before == third);
+        ConfigStore::revoke_before_credential_mutation(&dir).expect("write-ahead marker");
+        assert!(ConfigStore::ownership_marker(&path).is_some_and(|value| value != third));
+        // A pre-ownership binary serializes only public fields. Its write must
+        // not leave a valid authorization marker for a previous ledger.
+        let disk = ConfigStore::load_from_disk(&path).expect("legacy reader");
+        ConfigStore::write_atomic(&path, &disk).expect("legacy writer");
+        assert!(ConfigStore::ownership_marker(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_near_config_cap_fails_without_losing_existing_file() {
+        let dir = size_test_dir();
+        let path = ConfigStore::config_path(&dir);
+        let mut config = AppConfig::default();
+        config.saved_contact_ids.push(String::new());
+        let baseline = serde_json::to_vec_pretty(&config).unwrap().len();
+        config.saved_contact_ids[0] = "x".repeat(crypto::MAX_PLAINTEXT_BYTES - baseline);
+        ConfigStore::write_atomic(&path, &config).expect("exact legacy cap");
+        let before = fs::read(&path).unwrap();
+        assert!(ConfigStore::revoke_before_credential_mutation(&dir).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(ConfigStore::ownership_marker(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn size_test_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "phonebook-config-size-{}-{}",
@@ -876,6 +1777,541 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), original);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct FixtureEvidence {
+        password: Option<&'static str>,
+        session: Option<[u8; 32]>,
+    }
+    impl EvidenceProvider for FixtureEvidence {
+        fn password(&self, _: &LdapOrgConfig) -> Result<Option<Zeroizing<String>>, AppError> {
+            Ok(self.password.map(|value| Zeroizing::new(value.to_owned())))
+        }
+        fn integrated_session(&self) -> Option<[u8; 32]> {
+            self.session
+        }
+    }
+
+    fn ownership_fixture() -> (PathBuf, Db, FixtureEvidence) {
+        let dir = size_test_dir();
+        let db = Db::open_in_memory().unwrap();
+        let config = AppConfig {
+            ldap_configs: vec![synthetic_connection()],
+            ..Default::default()
+        };
+        ConfigStore::write_atomic(&ConfigStore::config_path(&dir), &config).unwrap();
+        let evidence = FixtureEvidence {
+            password: Some("fictional A"),
+            session: Some([3; 32]),
+        };
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        (dir, db, evidence)
+    }
+
+    fn fixture_record(guid: &str) -> UserRecord {
+        UserRecord {
+            object_guid: guid.into(),
+            sam_account_name: None,
+            first_name: None,
+            last_name: None,
+            middle_name: None,
+            display_name: "Synthetic Contact".into(),
+            sort_key: "synthetic contact".into(),
+            title: None,
+            department: None,
+            company: Some("Fixture".into()),
+            office: None,
+            email: Some("example@example.invalid".into()),
+            ip_phone: None,
+            phone_external: None,
+            phone_mobile: None,
+            manager: None,
+            manager_guid: None,
+            pager: None,
+            usn_changed: Some(1),
+            tokens: String::new(),
+            photo: None,
+        }
+    }
+
+    fn fixture_full(
+        dir: &Path,
+        db: &Db,
+        evidence: &FixtureEvidence,
+        principal: Option<[u8; 32]>,
+    ) -> SyncConnection {
+        let (_, connections) = ConfigStore::sync_snapshot(dir).unwrap();
+        let requested = connections[0].clone();
+        let mut attempt =
+            ConfigStore::prepare_display_attempt_with(dir, db, &requested, evidence).unwrap();
+        drop(attempt.password.take());
+        let selection = DirectoryCommit::plan(requested.cursor_owner, None, None, true);
+        ConfigStore::commit_display_attempt_with(
+            dir,
+            db,
+            &requested,
+            &attempt,
+            principal,
+            true,
+            &[fixture_record("old")],
+            &selection,
+            evidence,
+        )
+        .unwrap()
+        .expect("commit");
+        requested
+    }
+
+    fn fixture_cleanup(dir: &Path) {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK.lock().unwrap();
+        revisions.directories.remove(dir);
+        revisions.databases.remove(dir);
+        drop(revisions);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(feature = "embedded-config")]
+    fn managed_profile_rejects_local_external_scope_aba_without_changing_effective_digest() {
+        let mut a = AppConfig {
+            external_phonebook_enabled: true,
+            external_phonebook_paths: vec!["synthetic-A.xml".into()],
+            external_hide_ad_duplicates: false,
+            ..Default::default()
+        };
+        let mut b = AppConfig {
+            external_phonebook_enabled: false,
+            external_phonebook_paths: vec!["synthetic-B.xml".into()],
+            external_hide_ad_duplicates: true,
+            ..Default::default()
+        };
+        apply_managed(
+            &mut a,
+            super::super::embedded::profile().expect("synthetic embedded profile"),
+        );
+        apply_managed(
+            &mut b,
+            super::super::embedded::profile().expect("synthetic embedded profile"),
+        );
+        assert_eq!(
+            ConfigStore::external_config_digest(&a),
+            ConfigStore::external_config_digest(&b)
+        );
+        assert_eq!(a.external_phonebook_enabled, b.external_phonebook_enabled);
+        assert_eq!(a.external_phonebook_paths, b.external_phonebook_paths);
+    }
+
+    #[test]
+    #[cfg(not(feature = "embedded-config"))]
+    fn external_annotation_provenance_revoked_before_config_path_aba() {
+        let dir = size_test_dir();
+        let db = Db::open_in_memory().unwrap();
+        let config = AppConfig {
+            external_phonebook_enabled: true,
+            external_phonebook_paths: vec!["C:/synthetic/A.xml".into()],
+            external_hide_ad_duplicates: false,
+            ..Default::default()
+        };
+        ConfigStore::write_atomic(&ConfigStore::config_path(&dir), &config).unwrap();
+        let evidence = FixtureEvidence {
+            password: None,
+            session: Some([3; 32]),
+        };
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        let config = ConfigStore::load_effective(&dir).unwrap();
+        let digest = ConfigStore::external_config_digest(&config);
+        let data = [(
+            "XML fixture".into(),
+            vec![fixture_record("external-synthetic")],
+        )];
+        let origins = [Some([6; 32])];
+        db.replace_external_sources_with_provenance(
+            &data,
+            db.external_snapshot().unwrap(),
+            false,
+            Some(&digest),
+            Some(&origins),
+        )
+        .unwrap();
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.external_count().unwrap(), 1);
+        let first = db.annotation_owners(&["external-synthetic"]).unwrap()["external-synthetic"];
+        let stale = db.external_snapshot().unwrap();
+        let change = |path: &str| {
+            serde_json::from_value(serde_json::json!({
+            "externalPhonebookEnabled":true, "externalPhonebookPaths":[path], "externalHideAdDuplicates":false
+        })).unwrap()
+        };
+        ConfigStore::save(&dir, change("C:/synthetic/B.xml")).unwrap();
+        assert_eq!(db.external_count().unwrap(), 0);
+        assert!(db
+            .annotation_owners(&["external-synthetic"])
+            .unwrap()
+            .is_empty());
+        ConfigStore::save(&dir, change("C:/synthetic/A.xml")).unwrap();
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.external_count().unwrap(), 0);
+        assert!(db
+            .annotation_owners(&["external-synthetic"])
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .replace_external_sources_with_provenance(
+                &data,
+                stale,
+                false,
+                Some(&digest),
+                Some(&origins)
+            )
+            .is_err());
+        let config = ConfigStore::load_effective(&dir).unwrap();
+        let next = ConfigStore::external_config_digest(&config);
+        db.replace_external_sources_with_provenance(
+            &data,
+            db.external_snapshot().unwrap(),
+            false,
+            Some(&next),
+            Some(&origins),
+        )
+        .unwrap();
+        assert!(
+            db.annotation_owners(&["external-synthetic"]).unwrap()["external-synthetic"] != first
+        );
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    fn annotations_follow_verified_owner_not_guid_and_retired_values_survive() {
+        use super::super::annotations::{
+            AnnotationChange, AnnotationField, AnnotationOwner, Annotations,
+        };
+        let (dir, db, evidence) = ownership_fixture();
+        let requested = fixture_full(&dir, &db, &evidence, Some([9; 32]));
+        let first = db
+            .current_display_owner(&requested.connection.organization)
+            .unwrap()
+            .unwrap();
+        let first_key = AnnotationOwner::ad(&first.token);
+        let epoch = db.visibility_epoch().unwrap();
+        ConfigStore::contact_annotation(
+            &dir,
+            &db,
+            epoch,
+            "old",
+            Some(AnnotationChange::Favorite { value: true }),
+        )
+        .unwrap();
+        ConfigStore::contact_annotation(
+            &dir,
+            &db,
+            epoch,
+            "old",
+            Some(AnnotationChange::Field {
+                field: AnnotationField::Email,
+                value: Some("old@example.invalid".into()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ConfigStore::visible_favorites(&dir, &db, epoch)
+                .unwrap()
+                .ids,
+            vec!["old"]
+        );
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        let same_epoch = db.visibility_epoch().unwrap();
+        assert_eq!(
+            ConfigStore::contact_annotation(&dir, &db, same_epoch, "old", None)
+                .unwrap()
+                .fields[&AnnotationField::Email],
+            "old@example.invalid"
+        );
+        let changed = FixtureEvidence {
+            password: Some("fictional B"),
+            session: Some([4; 32]),
+        };
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &changed).unwrap();
+        let hidden_epoch = db.visibility_epoch().unwrap();
+        assert!(ConfigStore::contact_annotation(&dir, &db, hidden_epoch, "old", None).is_err());
+        assert!(ConfigStore::visible_favorites(&dir, &db, hidden_epoch)
+            .unwrap()
+            .ids
+            .is_empty());
+
+        let requested = fixture_full(&dir, &db, &changed, Some([8; 32]));
+        let next = db
+            .current_display_owner(&requested.connection.organization)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.token, next.token);
+        let new_epoch = db.visibility_epoch().unwrap();
+        assert!(ConfigStore::contact_annotation(
+            &dir,
+            &db,
+            epoch,
+            "old",
+            Some(AnnotationChange::Favorite { value: false })
+        )
+        .is_err());
+        let visible = ConfigStore::contact_annotation(&dir, &db, new_epoch, "old", None).unwrap();
+        assert!(!visible.favorite && visible.fields.is_empty());
+        assert!(ConfigStore::visible_favorites(&dir, &db, new_epoch)
+            .unwrap()
+            .ids
+            .is_empty());
+
+        let key = crypto::config_key(&ConfigStore::config_path(&dir)).unwrap();
+        let archived = Annotations::read(&dir, &key).unwrap();
+        assert!(archived.is_favorite(first_key, "old"));
+        assert_eq!(
+            archived.get(first_key, "old").fields[&AnnotationField::Email],
+            "old@example.invalid"
+        );
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    fn ordinary_config_save_retains_legacy_annotations_and_rejects_reassignment() {
+        let dir = size_test_dir();
+        let path = ConfigStore::config_path(&dir);
+        let mut old = AppConfig::default();
+        old.saved_contact_ids.push("legacy-synthetic".into());
+        old.email_overrides
+            .insert("legacy-synthetic".into(), "retained@example.invalid".into());
+        ConfigStore::write_atomic(&path, &old).unwrap();
+        let request = serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
+        ConfigStore::save(&dir, request).unwrap();
+        let disk = ConfigStore::load_from_disk(&path).unwrap();
+        assert_eq!(disk.saved_contact_ids, old.saved_contact_ids);
+        assert_eq!(disk.email_overrides, old.email_overrides);
+        let before = fs::read(&path).unwrap();
+        let invalid =
+            serde_json::from_value(serde_json::json!({"savedContactIds":["other-synthetic"]}))
+                .unwrap();
+        assert!(ConfigStore::save(&dir, invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    fn durable_same_local_auth_restores_offline_but_changed_evidence_retires_old_rows() {
+        let (dir, db, evidence) = ownership_fixture();
+        let requested = fixture_full(&dir, &db, &evidence, Some([9; 32]));
+        assert!(db
+            .current_display_owner(&requested.connection.organization)
+            .unwrap()
+            .is_some_and(|owner| owner.durable));
+        assert_eq!(db.count().unwrap(), 1);
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.count().unwrap(), 1);
+        let (_, after) = ConfigStore::sync_snapshot(&dir).unwrap();
+        assert_ne!(after[0].cursor_owner, requested.cursor_owner);
+        let changed = FixtureEvidence {
+            password: Some("fictional B"),
+            session: Some([4; 32]),
+        };
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &changed).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        let conn = db.conn_for_tests().lock().unwrap();
+        let raw: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(raw, 1);
+        drop(conn);
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    fn different_online_principal_hides_before_fetch_and_local_change_rejects_commit() {
+        let (dir, db, evidence) = ownership_fixture();
+        let requested = fixture_full(&dir, &db, &evidence, Some([9; 32]));
+        let mut attempt =
+            ConfigStore::prepare_display_attempt_with(&dir, &db, &requested, &evidence).unwrap();
+        assert!(attempt.visible_owner);
+        assert_eq!(attempt.expected_principal, Some([9; 32]));
+        drop(attempt.password.take());
+        let epoch = db.visibility_epoch().unwrap();
+        ConfigStore::observe_display_principal(&dir, &db, &requested, [8; 32]).unwrap();
+        assert!(db.check_visibility_epoch(epoch).is_err());
+        assert_eq!(db.count().unwrap(), 0);
+        let changed = FixtureEvidence {
+            password: Some("fictional B"),
+            session: Some([4; 32]),
+        };
+        let selection = DirectoryCommit::plan(requested.cursor_owner, None, None, true);
+        assert!(ConfigStore::commit_display_attempt_with(
+            &dir,
+            &db,
+            &requested,
+            &attempt,
+            Some([8; 32]),
+            true,
+            &[fixture_record("new")],
+            &selection,
+            &changed
+        )
+        .is_err());
+        assert_eq!(db.count().unwrap(), 0);
+        let conn = db.conn_for_tests().lock().unwrap();
+        let raw: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE object_guid='old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, 1);
+        drop(conn);
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    fn unavailable_sidecar_allows_process_only_and_never_offline_restore() {
+        let (dir, db, evidence) = ownership_fixture();
+        // Force an ordinary sidecar destination error using an isolated temp
+        // directory, not actual credentials/config or permissions changes.
+        fs::create_dir(dir.join("directory-owners.bin")).unwrap();
+        let requested = fixture_full(&dir, &db, &evidence, Some([9; 32]));
+        assert!(db
+            .current_display_owner(&requested.connection.organization)
+            .unwrap()
+            .is_some_and(|owner| !owner.durable));
+        assert_eq!(db.count().unwrap(), 1);
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    #[cfg(not(feature = "embedded-config"))]
+    fn config_aba_revokes_durable_owner_without_deleting_old_contacts() {
+        let (dir, db, evidence) = ownership_fixture();
+        let requested = fixture_full(&dir, &db, &evidence, Some([9; 32]));
+        let mut alternate = requested.connection.clone();
+        alternate.ldap_url = "ldaps://other.invalid".into();
+        for connection in [alternate, requested.connection.clone()] {
+            let request: SaveConfigRequest =
+                serde_json::from_value(serde_json::json!({"ldapConfigs":[connection]})).unwrap();
+            ConfigStore::save(&dir, request).unwrap();
+        }
+        assert_eq!(db.count().unwrap(), 0);
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        let conn = db.conn_for_tests().lock().unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop(conn);
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    fn failed_selection_with_changed_local_auth_retires_owner_without_recording_old_data() {
+        let (dir, db, evidence) = ownership_fixture();
+        let requested = fixture_full(&dir, &db, &evidence, Some([9; 32]));
+        let mut attempt =
+            ConfigStore::prepare_display_attempt_with(&dir, &db, &requested, &evidence).unwrap();
+        drop(attempt.password.take());
+        let changed = FixtureEvidence {
+            password: Some("fictional B"),
+            session: Some([4; 32]),
+        };
+        assert!(!ConfigStore::display_attempt_still_current_with(
+            &dir, &db, &requested, &attempt, &changed
+        )
+        .unwrap());
+        assert_eq!(db.count().unwrap(), 0);
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    fn unresolved_bind_context_is_process_only_even_with_principal_and_local_proof() {
+        let (dir, db, evidence) = ownership_fixture();
+        let (_, connections) = ConfigStore::sync_snapshot(&dir).unwrap();
+        let requested = connections[0].clone();
+        let mut attempt =
+            ConfigStore::prepare_display_attempt_with(&dir, &db, &requested, &evidence).unwrap();
+        drop(attempt.password.take());
+        let plan = DirectoryCommit::plan(requested.cursor_owner, None, None, true);
+        ConfigStore::commit_display_attempt_with(
+            &dir,
+            &db,
+            &requested,
+            &attempt,
+            Some([9; 32]),
+            false,
+            &[fixture_record("old")],
+            &plan,
+            &evidence,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(db
+            .current_display_owner(&requested.connection.organization)
+            .unwrap()
+            .is_some_and(|owner| !owner.durable));
+        assert_eq!(db.count().unwrap(), 1);
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    #[cfg(not(feature = "embedded-config"))]
+    fn exact_config_and_local_auth_restore_filtered_external_basis_offline() {
+        let (dir, db, evidence) = ownership_fixture();
+        let config = AppConfig {
+            ldap_configs: vec![synthetic_connection()],
+            external_phonebook_enabled: true,
+            external_phonebook_paths: vec!["fictional.xml".into()],
+            external_hide_ad_duplicates: true,
+            ..Default::default()
+        };
+        ConfigStore::write_atomic(&ConfigStore::config_path(&dir), &config).unwrap();
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        fixture_full(&dir, &db, &evidence, Some([9; 32]));
+        let digest = ConfigStore::external_config_digest(&config);
+        db.replace_external_sources_with_provenance(
+            &[("XML".into(), vec![fixture_record("xml")])],
+            db.external_snapshot().unwrap(),
+            true,
+            Some(&digest),
+            Some(&[Some([7; 32])]),
+        )
+        .unwrap();
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &evidence).unwrap();
+        assert_eq!(db.count().unwrap(), 2);
+        let changed = FixtureEvidence {
+            password: Some("fictional B"),
+            session: Some([4; 32]),
+        };
+        ConfigStore::initialize_directory_ownership_with(&dir, &db, &changed).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        assert!(db.external_cache_pending().unwrap());
+        fixture_cleanup(&dir);
+    }
+
+    #[test]
+    #[cfg(not(feature = "embedded-config"))]
+    fn stale_external_settings_cannot_commit_prepared_snapshot() {
+        let (dir, db, _) = ownership_fixture();
+        let old = ConfigStore::load_effective(&dir).unwrap();
+        let request:SaveConfigRequest=serde_json::from_value(serde_json::json!({"externalPhonebookEnabled":true,"externalPhonebookPaths":["fictional.xml"]})).unwrap();
+        ConfigStore::save(&dir, request).unwrap();
+        let mut ran = false;
+        assert!(ConfigStore::with_current_external_config(&dir, &old, || {
+            ran = true;
+            Ok(())
+        })
+        .is_err());
+        assert!(!ran);
+        assert_eq!(db.count().unwrap(), 0);
+        fixture_cleanup(&dir);
     }
 
     fn synthetic_connection() -> LdapOrgConfig {

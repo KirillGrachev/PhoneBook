@@ -100,7 +100,14 @@
     "open": "Oscail teagmhálaithe",
     "quit": "Scoir"
   },
+  "annotations": {
+    "legacyNotice": "Coinnítear na ceanáin roimhe seo agus na réimsí a iontráladh go háitiúil criptithe. Cuir leis an eolaire reatha arís iad.",
+    "unavailable": "Níl sonraí teagmhála áitiúla ar fáil. Tá réimsí an eolaire fós ar fáil.",
+    "saveFailed": "Níorbh fhéidir sábháil an athraithe áitiúil a dheimhniú.",
+    "retry": "Bain triail eile as"
+  },
   "sync": {
+    "verificationRequired": "Ní mór rochtain ar an eolaire a dheimhniú arís.",
     "running": "Ag sioncronú le AD…",
     "progress": "Taifid faighte: {{count}}",
     "firstRun": "An chéad sioncronú Active Directory",

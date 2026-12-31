@@ -7,6 +7,13 @@ import { useTranslation } from 'react-i18next';
 import { Loader2 } from '@/components/icons';
 
 import { isTauri } from '@/api/backend';
+import { useQueryClient } from '@tanstack/react-query';
+import {
+  directoryVisibility,
+  startDirectoryVisibilityMonitor,
+  useDirectoryVisibility,
+} from '@/api/directoryVisibility';
+import { DIRECTORY_QUERY_KEYS } from '@/hooks/useSyncStatus';
 import { TitleBar } from '@/components/TitleBar';
 import { SplashScreen } from '@/components/SplashScreen';
 import { PhonebookView } from '@/features/contacts/PhonebookView';
@@ -25,6 +32,30 @@ import { useAppStore } from '@/store/useAppStore';
 /** The root component: providers, hydration, splash and routing. */
 export default function App() {
   useDesktopEnvironment();
+  const queryClient = useQueryClient();
+  const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
+
+  useEffect(() => {
+    const unsubscribe = directoryVisibility.subscribe(() => {
+      // Retire every renderer copy before allowing reads in the new generation.
+      // No exit animation for old contact cards/portals.
+      const state = useAppStore.getState();
+      if (useAppStore.persist.hasHydrated() && (state.selectedId || state.selectedOrg || state.selectedGroupId)) {
+        useAppStore.setState({ selectedId: null, selectedOrg: null, selectedGroupId: null });
+      }
+      toast.dismiss();
+      for (const key of DIRECTORY_QUERY_KEYS) {
+        void queryClient.cancelQueries({ queryKey: [...key] });
+        queryClient.removeQueries({ queryKey: [...key] });
+      }
+    });
+    const stop = startDirectoryVisibilityMonitor();
+    return () => {
+      unsubscribe();
+      stop();
+    };
+  }, [queryClient]);
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -123,13 +154,20 @@ export default function App() {
             <main className="flex-1 overflow-hidden relative flex flex-col min-h-0">
               <Suspense fallback={<div className="flex-1 flex items-center justify-center text-muted-foreground" />}>
                 <Routes location={location}>
-                  <Route path="/" element={<PhonebookView />} />
+                  <Route
+                    path="/"
+                    element={<DirectoryScreen key={visibility.generation} available={visibility.available} />}
+                  />
                   <Route path="/settings" element={<SettingsPage onClose={() => navigate('/')} />} />
-                  <Route path="*" element={<PhonebookView />} />
+                  <Route
+                    path="*"
+                    element={<DirectoryScreen key={visibility.generation} available={visibility.available} />}
+                  />
                 </Routes>
               </Suspense>
 
               <Toaster
+                key={visibility.generation}
                 position="bottom-right"
                 theme={theme === 'system' ? 'system' : (theme as 'light' | 'dark')}
                 duration={4000}
@@ -148,6 +186,20 @@ export default function App() {
         )}
       </AnimatePresence>
     </MotionConfig>
+  );
+}
+
+function DirectoryScreen({ available }: { available: boolean }) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  if (available) return <PhonebookView />;
+  return (
+    <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground" role="status">
+      <p>{t('sync.verificationRequired')}</p>
+      <button type="button" className="text-primary underline" onClick={() => navigate('/settings')}>
+        {t('settings')}
+      </button>
+    </div>
   );
 }
 

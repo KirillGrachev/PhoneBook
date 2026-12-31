@@ -100,7 +100,14 @@
     "open": "Atidaryti kontaktus",
     "quit": "Išeiti"
   },
+  "annotations": {
+    "legacyNotice": "Ankstesni parankiniai ir vietoje įvesti laukai išsaugoti užšifruoti. Pridėkite juos iš naujo prie dabartinio katalogo.",
+    "unavailable": "Vietiniai kontaktų duomenys nepasiekiami. Katalogo laukai tebėra pasiekiami.",
+    "saveFailed": "Nepavyko patvirtinti vietinio pakeitimo išsaugojimo.",
+    "retry": "Bandyti dar kartą"
+  },
   "sync": {
+    "verificationRequired": "Prieigą prie katalogo reikia patvirtinti iš naujo.",
     "running": "Sinchronizuojama su AD…",
     "progress": "Gauta įrašų: {{count}}",
     "firstRun": "Pirmasis Active Directory sinchronizavimas",

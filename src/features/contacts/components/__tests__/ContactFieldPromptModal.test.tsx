@@ -53,3 +53,38 @@ describe('ContactFieldPromptModal', () => {
     expect(onReset).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('unverified local field storage', () => {
+  it('offers email one-time use but no remember option without owner proof', async () => {
+    const submit = vi.fn();
+    render(
+      <ContactFieldPromptModal
+        isOpen
+        fullName="Synthetic"
+        field="email"
+        allowRemember={false}
+        onCancel={vi.fn()}
+        onSubmit={submit}
+      />,
+    );
+    expect(screen.queryByRole('switch')).toBeNull();
+    await userEvent.type(screen.getByRole('textbox'), 'synthetic@example.invalid');
+    await userEvent.click(screen.getByRole('button', { name: 'emailPrompt.submit' }));
+    expect(submit).toHaveBeenCalledWith('synthetic@example.invalid', false);
+  });
+
+  it('blocks local-only submit while save is pending', () => {
+    render(
+      <ContactFieldPromptModal
+        isOpen
+        fullName="Synthetic"
+        field="department"
+        busy
+        onCancel={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'contactFieldPrompt.submit' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'action.cancelBtn' })).toBeDisabled();
+  });
+});

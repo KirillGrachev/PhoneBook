@@ -52,9 +52,10 @@ pub(super) fn unchanged_full_rows<'a>(
                     u.sort_key, u.title, u.email, u.ip_phone, u.phone_external,
                     u.phone_mobile, u.pager, u.manager, u.manager_guid, u.photo,
                     u.org_id, orgs.name_key, orgs.name, u.department_id,
-                    departments.name, u.location_id, locations.name
+                    departments.name, u.location_id, locations.name, label.name
              FROM users u
              LEFT JOIN orgs ON orgs.id = u.org_id
+             LEFT JOIN user_company_label AS label ON label.object_guid=u.object_guid AND label.source_id=u.source_id AND label.org_id=u.org_id
              LEFT JOIN departments ON departments.id = u.department_id
              LEFT JOIN locations ON locations.id = u.location_id
              WHERE u.source_id = ?1",
@@ -183,14 +184,16 @@ fn company_matches(row: &Row<'_>, value: Option<&str>) -> rusqlite::Result<bool>
     let Some(name) = nonempty_lookup(value) else {
         return Ok(matches!(row.get_ref(17)?, ValueRef::Null)
             && text_equals(row, 18, None)?
-            && text_equals(row, 19, None)?);
+            && text_equals(row, 19, None)?
+            && text_equals(row, 24, None)?);
     };
     // resolve_org uses company_key and only updates the canonical display
     // spelling if the trimmed input is bytewise larger (SQLite BINARY).
     // A larger stored spelling is already what reinserting this row preserves.
     Ok(matches!(row.get_ref(17)?, ValueRef::Integer(_))
         && text_equals(row, 18, Some(&company_key(name)))?
-        && matches!(row.get_ref(19)?, ValueRef::Text(stored) if stored >= name.as_bytes()))
+        && matches!(row.get_ref(19)?, ValueRef::Text(stored) if stored >= name.as_bytes())
+        && text_equals(row, 24, Some(name))?)
 }
 
 fn user_matches(row: &Row<'_>, user: &UserRecord) -> rusqlite::Result<bool> {

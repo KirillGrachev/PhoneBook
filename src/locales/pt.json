@@ -100,7 +100,14 @@
     "open": "Abrir contactos",
     "quit": "Sair"
   },
+  "annotations": {
+    "legacyNotice": "Os favoritos anteriores e os campos inseridos localmente permanecem cifrados. Volte a adicioná-los ao diretório atual.",
+    "unavailable": "Os dados de contacto locais estão indisponíveis. Os campos do diretório continuam disponíveis.",
+    "saveFailed": "Não foi possível confirmar a gravação da alteração local.",
+    "retry": "Tentar novamente"
+  },
   "sync": {
+    "verificationRequired": "É necessário verificar novamente o acesso ao diretório.",
     "running": "A sincronizar com o AD…",
     "progress": "Registos obtidos: {{count}}",
     "firstRun": "Primeira sincronização do Active Directory",
