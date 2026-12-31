@@ -1,53 +1,29 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import i18n from '@/lib/i18n';
+import i18n, { changeUiLanguage } from '@/lib/i18n';
 import { translateBackendError } from '@/lib/errors';
+import { LANGUAGES } from '@/lib/languages';
 
-afterEach(() => {
-  document.documentElement.lang = 'ru';
+afterEach(async () => {
+  await changeUiLanguage('en');
 });
 
-describe('translateBackendError: язык', () => {
-  it('для английского UI не подставляет русский details', () => {
-    document.documentElement.lang = 'en';
-    const text = translateBackendError(
-      { code: 'LDAP_AUTH', message: 'Отказано в авторизации: data 52e', details: 'data 52e' },
-      i18n.t.bind(i18n),
-    );
-    expect(text).toBe('Authentication failed');
-  });
-
-  it('для английского UI не показывает кириллицу ни для одного кода', () => {
-    document.documentElement.lang = 'en';
-    const codes = [
-      'CONFIG_ERROR',
-      'VALIDATION',
-      'LDAP_UNREACHABLE',
-      'LDAP_TIMEOUT',
-      'LDAP_AUTH',
-      'LDAP_TLS',
-      'LDAP_PROTOCOL',
-      'DB_ERROR',
-      'EXTERNAL_FILE',
-      'NOT_FOUND',
-      'INTERNAL',
-      'NOT_RUNNING_IN_DESKTOP',
-    ];
-    for (const code of codes) {
-      const text = translateBackendError(
-        { code, message: 'Русское сообщение', details: 'Русские детали' },
-        i18n.t.bind(i18n),
-      );
-      expect(text, code).not.toMatch(/[А-Яа-яЁё]/);
+describe('translated backend errors', () => {
+  it('does not render untrusted details in any UI language', async () => {
+    const payload = { code: 'LDAP_AUTH', message: 'raw error', details: 'private-test-data' };
+    for (const { code } of LANGUAGES) {
+      await changeUiLanguage(code);
+      const translated = translateBackendError(payload, i18n.t.bind(i18n));
+      expect(translated, code).toBe(i18n.t('errors.LDAP_AUTH'));
+      expect(translated, code).not.toContain('private-test-data');
+      expect(translated, code).not.toContain('raw error');
+      expect(translated, code).not.toBe('errors.LDAP_AUTH');
     }
   });
-
-  it('для русского UI сохраняет details', () => {
-    document.documentElement.lang = 'ru';
-    const text = translateBackendError(
-      { code: 'LDAP_AUTH', message: 'Отказано в авторизации: data 52e', details: 'data 52e' },
-      i18n.t.bind(i18n),
+  it('uses the localized unknown message for an unknown error code', async () => {
+    await changeUiLanguage('ru');
+    expect(translateBackendError({ code: 'UNRECOGNIZED', message: 'raw secret' }, i18n.t.bind(i18n))).toBe(
+      i18n.t('errors.UNKNOWN'),
     );
-    expect(text).toContain('data 52e');
   });
 });

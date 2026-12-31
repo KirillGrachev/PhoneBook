@@ -147,7 +147,68 @@ mod tests {
         assert_eq!(normalize_theme("dark"), "dark");
         assert_eq!(normalize_theme("hacker"), "system");
         assert_eq!(normalize_language("en"), "en");
-        assert_eq!(normalize_language("de"), "en");
+        assert_eq!(normalize_language("de"), "de");
+        assert_eq!(normalize_language("PT-PT"), "pt");
+        assert_eq!(normalize_language("az-Latn-AZ"), "az");
+        assert_eq!(normalize_language("uz_Latn_UZ"), "uz");
+        assert_eq!(normalize_language("es-419"), "es");
+        assert_eq!(normalize_language("zz"), "en");
+        assert_eq!(normalize_language("de-DE-extra"), "en");
+        for code in [
+            "az", "be", "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "ga", "hr",
+            "hu", "hy", "it", "ka", "kk", "ky", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru",
+            "sk", "sl", "sv", "tg", "tk", "uk", "uz",
+        ] {
+            assert_eq!(normalize_language(code), code);
+            let config = AppConfig {
+                language: code.to_string(),
+                ..AppConfig::default()
+            };
+            let rendered = super::share::ConfigShareFile::new(config)
+                .render()
+                .expect("export");
+            let imported = super::share::ConfigShareFile::parse(&rendered).expect("import");
+            assert_eq!(imported.language, code);
+        }
+    }
+
+    #[test]
+    fn config_save_load_preserves_all_35_ui_languages_in_default_and_managed() {
+        let dir = std::env::temp_dir().join(format!(
+            "phonebook-ui35-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).expect("isolated language test directory");
+        let mut cases: Vec<(&str, &str)> = [
+            "az", "be", "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "ga", "hr",
+            "hu", "hy", "it", "ka", "kk", "ky", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru",
+            "sk", "sl", "sv", "tg", "tk", "uk", "uz",
+        ]
+        .into_iter()
+        .map(|code| (code, code))
+        .collect();
+        cases.extend([("az-Latn-AZ", "az"), ("uz_Latn_UZ", "uz"), ("zz", "en")]);
+        for (requested, expected) in cases {
+            let request: SaveConfigRequest =
+                serde_json::from_value(serde_json::json!({"language": requested}))
+                    .expect("synthetic language request");
+            let saved = ConfigStore::save(&dir, request).expect("save language");
+            assert_eq!(saved.language, expected);
+            let loaded = ConfigStore::load(&dir).expect("load language");
+            assert_eq!(loaded.language, expected);
+            assert_eq!(loaded.managed, cfg!(feature = "embedded-config"));
+            #[cfg(feature = "embedded-config")]
+            assert_eq!(loaded.managed_profile.as_deref(), Some("test-profile"));
+            let disk = ConfigStore::load_from_disk(&ConfigStore::config_path(&dir))
+                .expect("read local preference");
+            assert_eq!(disk.language, expected);
+            assert!(!disk.managed);
+        }
+        fs::remove_dir_all(&dir).expect("remove isolated language test directory");
     }
 
     #[cfg(feature = "embedded-config")]

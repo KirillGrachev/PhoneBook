@@ -9,8 +9,7 @@
 /** The appearance theme (the backend normalizes to one of three values). */
 export type ThemeName = 'light' | 'dark' | 'system';
 
-/** The interface language (the backend normalizes to ru/en). */
-export type LanguageCode = 'ru' | 'en';
+export type { LanguageCode } from '@/lib/languages';
 
 export interface EmployeeDto {
   objectGuid: string;

@@ -3,6 +3,9 @@ import { useTranslation } from 'react-i18next';
 
 import { Switch } from '@/components/ui/Switch';
 import { cn } from '@/lib/utils';
+import { LANGUAGES, normalizeLanguage } from '@/lib/languages';
+import { changeUiLanguage } from '@/lib/i18n';
+import { toast } from 'sonner';
 import { useAppStore, type ThemeName } from '@/store/useAppStore';
 
 import { SECTION_HEADING_CLASS, SWITCH_ROW_CLASS } from './settingsStyles';
@@ -19,7 +22,7 @@ const THEME_OPTIONS: { value: ThemeName; icon: typeof Sun; labelKey: string }[] 
  * navigation, not a scrollable dump of all groups in a row.
  */
 export function SettingsInterfaceView() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
 
   const theme = useAppStore((state) => state.theme);
   const setTheme = useAppStore((state) => state.setTheme);
@@ -78,25 +81,31 @@ export function SettingsInterfaceView() {
         <h4 id="language-heading" className={SECTION_HEADING_CLASS}>
           {t('language')}
         </h4>
-        <div className="bg-input rounded-[16px] p-1.5 flex" role="radiogroup" aria-label={t('language')}>
-          {(['ru', 'en'] as const).map((code) => (
-            <button
-              key={code}
-              type="button"
-              role="radio"
-              aria-checked={language === code}
-              onClick={() => setLanguage(code)}
-              className={cn(
-                'flex-1 flex items-center justify-center gap-2 py-2 rounded-[12px] text-[14px] transition-all outline-none mx-0.5 font-medium cursor-pointer',
-                language === code
-                  ? 'bg-primary text-primary-foreground shadow-[0_2px_8px_rgba(0,0,0,0.12)]'
-                  : 'text-foreground/80 hover:text-foreground hover:bg-black/5 dark:hover:bg-white/10',
-              )}
-            >
-              <span>{code === 'ru' ? t('langRu') : t('langEn')}</span>
-            </button>
+        <select
+          aria-labelledby="language-heading"
+          value={language}
+          onChange={(event) => setLanguage(normalizeLanguage(event.currentTarget.value))}
+          className="w-full bg-input text-foreground rounded-[12px] px-3 py-2.5 text-[14px] cursor-pointer"
+        >
+          {LANGUAGES.map(({ code, nativeName }) => (
+            <option key={code} value={code} lang={code}>
+              {nativeName}
+            </option>
           ))}
-        </div>
+        </select>
+        {i18n.resolvedLanguage !== language && (
+          <button
+            type="button"
+            className="text-[13px] text-primary cursor-pointer"
+            onClick={() => {
+              void changeUiLanguage(language).catch(() => {
+                toast.error(`${t('language')}: ${t('settings.loadError')}`, { id: 'language-load-error' });
+              });
+            }}
+          >
+            {t('retry')}
+          </button>
+        )}
       </section>
 
       <section className="space-y-2.5" aria-labelledby="animations-heading">

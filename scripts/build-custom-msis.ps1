@@ -115,8 +115,8 @@ finally {
     $env:TMP = $previousTmp
 }
 
-# Unified uses exactly the English MSI bytes. PhoneBook application UI is
-# still Russian/English; installer language does not add application locales.
+# Unified uses exactly the English MSI bytes. The installer language is
+# independent of the application language, which is selected in Settings.
 $unifiedSources = @(Get-ChildItem -LiteralPath $bundleDir -Filter "*_${version}_x64_en-US.msi" -File)
 if ($unifiedSources.Count -ne 1) { throw "Expected exactly one English MSI in $bundleDir" }
 $unifiedSource = $unifiedSources[0]

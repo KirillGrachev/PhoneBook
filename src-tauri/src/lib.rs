@@ -13,7 +13,6 @@ mod uninstaller;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
@@ -240,13 +239,9 @@ fn init_tracing(app: &AppHandle, config_dir: &std::path::Path) {
 }
 
 fn init_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let show_item = MenuItem::with_id(app, "show", "Открыть контакты", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
-
+    // The frontend installs the menu after its selected language is loaded.
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Телефонный справочник КМАруда")
-        .menu(&menu)
+        .tooltip("KMAruda PhoneBook")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),

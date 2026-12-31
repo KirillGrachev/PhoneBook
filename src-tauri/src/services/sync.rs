@@ -242,7 +242,7 @@ impl SyncManager {
                     SyncEvent::Error {
                         organization: String::new(),
                         code: AppError::Config(String::new()).code().to_string(),
-                        message: "Не указано ни одного подключения к Active Directory".into(),
+                        message: "CONFIG_ERROR".into(),
                     },
                 );
             } else {
@@ -601,13 +601,13 @@ async fn report_failure(app: &AppHandle, state: &AppState, org: &LdapOrgConfig, 
     let write_result = tokio::task::spawn_blocking(move || {
         ConfigStore::with_current_sync_connection(&config_dir, &saved_connection, || {
             warn!(organization = %saved_connection.organization, error = %msg_err, "LDAP sync failed");
-            let result = db_err.set_sync_error_deferred(&saved_connection.organization, &msg_err);
+            let result = db_err.set_sync_error_deferred(&saved_connection.organization, &code);
             emit(
                 &finish_app,
                 SyncEvent::Error {
                     organization: saved_connection.organization.clone(),
+                    message: code.clone(),
                     code,
-                    message: msg_err,
                 },
             );
             result

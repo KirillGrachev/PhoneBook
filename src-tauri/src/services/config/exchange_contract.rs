@@ -136,5 +136,6 @@ pub(crate) fn parse_config_share(content: &str) -> Result<ConfigShareFile, Excha
         org.allow_invalid_tls = false;
     }
     file.config.external_phonebook_enabled = false;
+    file.config.language = super::model::normalize_language(&file.config.language);
     Ok(file)
 }

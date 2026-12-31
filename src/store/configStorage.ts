@@ -17,6 +17,7 @@ import type { StateStorage } from 'zustand/middleware';
 import { configApi } from '@/api/directory';
 import type { AppConfigDto, LdapOrgInput } from '@/api/contracts';
 import i18n from '@/lib/i18n';
+import { normalizeLanguage } from '@/lib/languages';
 
 import { useAppStore } from './useAppStore';
 
@@ -108,7 +109,7 @@ function enqueueSave(value: string): void {
 export async function preloadLanguage(): Promise<string | null> {
   try {
     const config = await loadConfig();
-    return config.language || null;
+    return normalizeLanguage(config.language);
   } catch {
     return null;
   }
@@ -132,7 +133,7 @@ async function persistNow(value: string): Promise<void> {
     const state = parsed.state ?? {};
     const saved = await configApi.save({
       theme: state.theme ?? 'system',
-      language: state.language ?? 'en',
+      language: normalizeLanguage(state.language),
       globalMode: state.globalMode ?? false,
       testMode: state.testMode ?? false,
       animationsEnabled: state.animationsEnabled ?? true,
@@ -213,7 +214,7 @@ export const configStorage: StateStorage = {
       return JSON.stringify({
         state: {
           theme: config.theme,
-          language: config.language,
+          language: normalizeLanguage(config.language),
           globalMode: config.globalMode,
           managed: config.managed,
           managedProfile: config.managedProfile,

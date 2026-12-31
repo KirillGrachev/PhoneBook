@@ -1,33 +1,42 @@
 import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import '@/lib/i18n';
-
+import i18n, { changeUiLanguage } from '@/lib/i18n';
 import { SyncMetaLine } from '../SyncMetaLine';
 
-const longError =
-  'Сервер требует аутентификацию. Заполните поля «Учётная запись» и «Пароль» в настройках Active Directory и сохраните пароль. Подробности: 000004DC: LdapErr: DSID-0C090A5C, comment: In order to perform this operation a successful bind must be completed on the connection.';
+const syncState = { organization: 'test-org', lastSyncAt: null, lastCount: null };
+
+afterEach(async () => {
+  await changeUiLanguage('en');
+});
 
 describe('SyncMetaLine', () => {
-  it('wraps a long synchronization error inside the card instead of truncating it off-screen', () => {
+  it('wraps a localized synchronization error inside the card instead of truncating it', async () => {
+    await changeUiLanguage('de');
+    const expected = i18n.t('errors.LDAP_TIMEOUT');
     render(
-      <SyncMetaLine
-        organization="КМАруда"
-        locale="ru"
-        syncStates={[
-          {
-            organization: 'КМАруда',
-            lastSyncAt: null,
-            lastCount: null,
-            lastError: longError,
-          },
-        ]}
-      />,
+      <SyncMetaLine organization="test-org" locale="de" syncStates={[{ ...syncState, lastError: 'LDAP_TIMEOUT' }]} />,
     );
-
-    const text = screen.getByText(longError);
+    const text = screen.getByText(expected);
     expect(text).toHaveClass('break-words');
     expect(text.className).not.toContain('truncate');
-    expect(screen.getByTitle(longError)).toBeInTheDocument();
+    expect(screen.getByTitle(expected)).toBeInTheDocument();
+  });
+  it('shows a stable code in the active locale and never shows a legacy raw message', async () => {
+    await changeUiLanguage('fr');
+    const { rerender } = render(
+      <SyncMetaLine organization="test-org" locale="fr" syncStates={[{ ...syncState, lastError: 'LDAP_AUTH' }]} />,
+    );
+    expect(screen.getByText(i18n.t('errors.LDAP_AUTH'))).toBeTruthy();
+    rerender(
+      <SyncMetaLine
+        organization="test-org"
+        locale="fr"
+        syncStates={[{ ...syncState, lastError: 'private-test-error' }]}
+      />,
+    );
+    expect(screen.getByText(i18n.t('sync.errorShort'))).toBeTruthy();
+    expect(screen.queryByText('private-test-error')).toBeNull();
+    expect(screen.queryByTitle('private-test-error')).toBeNull();
   });
 });

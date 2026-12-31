@@ -17,8 +17,17 @@ export function formatRelativeTime(unixSeconds: number | null | undefined, local
   }
   const diffMs = Date.now() - date.getTime();
   const minutes = Math.floor(diffMs / 60_000);
+  if (Intl.RelativeTimeFormat.supportedLocalesOf(locale).length === 0) {
+    return new Intl.DateTimeFormat(locale, {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date);
+  }
   if (minutes < 1) {
-    return locale === 'en' ? 'just now' : 'только что';
+    return new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(0, 'second');
   }
   const formatter = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
   if (minutes < 60) {

@@ -3,7 +3,7 @@
 use crate::error::AppError;
 use url::Url;
 
-use super::model::{default_language, default_theme, LdapOrgConfig, LdapOrgInput, OrgGroup};
+use super::model::{default_theme, LdapOrgConfig, LdapOrgInput, OrgGroup};
 
 pub(super) fn validate_orgs(inputs: Vec<LdapOrgInput>) -> Result<Vec<LdapOrgConfig>, AppError> {
     let mut configs = Vec::with_capacity(inputs.len());
@@ -95,12 +95,7 @@ pub(super) fn normalize_theme(value: &str) -> String {
     }
 }
 
-pub(super) fn normalize_language(value: &str) -> String {
-    match value {
-        "ru" | "en" => value.to_string(),
-        _ => default_language(),
-    }
-}
+pub(super) use super::model::normalize_language;
 
 /// Validation and normalization of organization groups (union filters).
 ///

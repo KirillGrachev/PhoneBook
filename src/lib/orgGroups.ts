@@ -112,8 +112,12 @@ export const CONFIG_SHARE_VERSION = 1;
 /** The file name when exporting in the browser (demo mode). */
 export const ORG_GROUPS_SHARE_FILE_NAME = 'kmaruda-org-groups.json';
 
-/** An exchange file format error: the text is ready to show to the user. */
-export class OrgGroupsFileError extends Error {}
+/** A stable localization key for a malformed exchange file. */
+export class OrgGroupsFileError extends Error {
+  constructor(readonly translationKey: string) {
+    super(translationKey);
+  }
+}
 
 /** Organization name to a canonical form: trimming + collapsing repeated spaces. */
 export function normalizeOrgName(value: string): string {
@@ -121,8 +125,17 @@ export function normalizeOrgName(value: string): string {
 }
 
 function normalizeGroup(group: OrgGroupDto): OrgGroupDto | null {
-  const name = normalizeOrgName(group.name ?? '');
-  if (!name || !group.id?.trim()) {
+  if (
+    !group ||
+    typeof group !== 'object' ||
+    typeof group.name !== 'string' ||
+    typeof group.id !== 'string' ||
+    (group.orgs != null && (!Array.isArray(group.orgs) || group.orgs.some((org) => typeof org !== 'string')))
+  ) {
+    return null;
+  }
+  const name = normalizeOrgName(group.name);
+  if (!name || !group.id.trim()) {
     return null;
   }
   const orgs = [...new Set((group.orgs ?? []).map((org) => normalizeOrgName(org)).filter((org) => org !== ''))];
@@ -136,7 +149,7 @@ function normalizeGroup(group: OrgGroupDto): OrgGroupDto | null {
  */
 export function validateOrgGroupsFile(value: unknown): OrgGroupsFileDto {
   if (!value || typeof value !== 'object') {
-    throw new OrgGroupsFileError('Файл групп организаций не является корректным JSON-объектом');
+    throw new OrgGroupsFileError('settings.orgGroupsInvalidObject');
   }
   const candidate = value as Partial<OrgGroupsFileDto> & {
     config?: { orgGroups?: unknown; enterpriseGroupId?: unknown };
@@ -148,28 +161,22 @@ export function validateOrgGroupsFile(value: unknown): OrgGroupsFileDto {
 
   if (candidate.format === CONFIG_SHARE_FORMAT) {
     if (typeof candidate.version !== 'number' || candidate.version > CONFIG_SHARE_VERSION) {
-      throw new OrgGroupsFileError(
-        'Файл конфигурации создан более новой версией приложения (версия формата новее поддерживаемой)',
-      );
+      throw new OrgGroupsFileError('settings.orgGroupsUnsupportedVersion');
     }
     if (!candidate.config || !Array.isArray(candidate.config.orgGroups)) {
-      throw new OrgGroupsFileError('В файле конфигурации нет списка групп организаций');
+      throw new OrgGroupsFileError('settings.orgGroupsMissingList');
     }
     sourceGroups = candidate.config.orgGroups;
     sourceEnterpriseGroupId = candidate.config.enterpriseGroupId;
   } else {
     if (candidate.format !== ORG_GROUPS_SHARE_FORMAT) {
-      throw new OrgGroupsFileError(
-        `Это не файл групп организаций KMAruda PhoneBook (неизвестный формат «${String(candidate.format)}»)`,
-      );
+      throw new OrgGroupsFileError('settings.orgGroupsInvalidFormat');
     }
     if (typeof candidate.version !== 'number' || candidate.version > ORG_GROUPS_SHARE_VERSION) {
-      throw new OrgGroupsFileError(
-        'Файл групп организаций создан более новой версией приложения (версия формата новее поддерживаемой)',
-      );
+      throw new OrgGroupsFileError('settings.orgGroupsUnsupportedVersion');
     }
     if (!Array.isArray(candidate.groups)) {
-      throw new OrgGroupsFileError('В файле групп организаций нет списка групп');
+      throw new OrgGroupsFileError('settings.orgGroupsMissingList');
     }
     sourceGroups = candidate.groups;
     sourceEnterpriseGroupId = candidate.enterpriseGroupId;
@@ -182,13 +189,13 @@ export function validateOrgGroupsFile(value: unknown): OrgGroupsFileDto {
   for (const raw of sourceGroups) {
     const group = normalizeGroup(raw as OrgGroupDto);
     if (!group) {
-      throw new OrgGroupsFileError('В файле групп организаций есть группа без названия или идентификатора');
+      throw new OrgGroupsFileError('settings.orgGroupsInvalidGroup');
     }
     if (ids.has(group.id)) {
-      throw new OrgGroupsFileError(`В файле групп организаций дублируется идентификатор группы «${group.name}»`);
+      throw new OrgGroupsFileError('settings.orgGroupsDuplicateId');
     }
     if (names.has(group.name.toLowerCase())) {
-      throw new OrgGroupsFileError(`В файле групп организаций дублируется название «${group.name}»`);
+      throw new OrgGroupsFileError('settings.orgGroupsDuplicateName');
     }
     ids.add(group.id);
     names.add(group.name.toLowerCase());

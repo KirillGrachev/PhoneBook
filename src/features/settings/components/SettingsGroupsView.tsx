@@ -129,7 +129,7 @@ export function SettingsGroupsView() {
         importError instanceof ExchangeFileError
           ? t(importError.translationKey)
           : importError instanceof OrgGroupsFileError
-            ? importError.message
+            ? t(importError.translationKey)
             : importError instanceof SyntaxError
               ? t('settings.orgGroupsImportNotJson')
               : translateBackendError(importError, t);

@@ -52,14 +52,10 @@ export class ErrorBoundary extends Component<Props, State> {
             <AlertTriangle className="w-8 h-8" aria-hidden />
           </div>
 
-          <h2 className="text-xl font-bold text-foreground mb-2">
-            {i18n.language === 'en' ? 'Something went wrong' : 'Что-то пошло не так'}
-          </h2>
+          <h2 className="text-xl font-bold text-foreground mb-2">{t('errorBoundary.title')}</h2>
 
           <p className="text-muted-foreground text-sm mb-8 leading-relaxed">
-            {i18n.language === 'en'
-              ? 'A part of the UI crashed. You can retry rendering or restart the application.'
-              : 'Фрагмент интерфейса завершился с ошибкой. Можно повторить отрисовку или перезапустить приложение.'}
+            {t('errorBoundary.description')}
             {import.meta.env.DEV && this.state.error && (
               <span className="block mt-4 text-xs font-mono bg-black/10 dark:bg-white/5 p-2 rounded text-left overflow-x-auto text-foreground/70">
                 {this.state.error.message}
@@ -81,7 +77,7 @@ export class ErrorBoundary extends Component<Props, State> {
               className="flex items-center justify-center gap-2 px-4 py-3 bg-primary hover:bg-primary-hover text-white rounded-lg font-medium transition-colors flex-1 cursor-pointer"
             >
               <Refresh className="w-4 h-4" aria-hidden />
-              {i18n.language === 'en' ? 'Restart' : 'Перезапустить'}
+              {t('errorBoundary.restart')}
             </button>
           </div>
         </div>

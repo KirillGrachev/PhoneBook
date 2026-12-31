@@ -52,6 +52,7 @@ impl ConfigStore {
         let path = Self::config_path(dir);
         let plaintext_on_disk = Self::is_plaintext(&path)?;
         let mut config = Self::load_from_disk(&path)?;
+        config.language = normalize_language(&config.language);
         // Migrate the legacy single path into the list on first load.
         if config.external_phonebook_paths.is_empty() {
             if let Some(path) = config.external_phonebook_path.take() {

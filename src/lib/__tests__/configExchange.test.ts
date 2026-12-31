@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { AppConfigDto } from '@/api/contracts';
+import { LANGUAGES } from '@/lib/languages';
 import {
   buildConfigPatch,
   ConfigFileError,
@@ -144,4 +145,13 @@ describe('parseConfigFileContent', () => {
     expect(dto.orgGroups[0].orgs).toEqual(['X']);
     expect(dto.emailOverrides).toEqual({ g1: 'ok@kmaruda.ru' });
   });
+});
+
+// The browser and native import/export paths accept the same canonical codes.
+it('retains all 35 languages on config exchange', () => {
+  for (const { code } of LANGUAGES) {
+    const original = { ...sampleConfig(), language: code };
+    const imported = parseConfigFileContent(renderConfigFile(buildConfigPatch(original)), 'invalid');
+    expect(imported.language).toBe(code);
+  }
 });

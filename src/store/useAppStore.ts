@@ -6,6 +6,7 @@ import type { LdapOrgConfigDto, OrgGroupDto } from '@/api/contracts';
 import type { TabType } from '@/types';
 
 import { configStorage } from './configStorage';
+import { normalizeLanguage } from '@/lib/languages';
 
 /** The appearance theme: light / dark / system. */
 import type { LanguageCode, ThemeName } from '@/api/contracts';
@@ -93,7 +94,7 @@ const createSettingsSlice: StateCreator<AppStore, [['zustand/persist', unknown]]
   theme: 'system',
   setTheme: (theme) => set({ theme }),
   language: 'en',
-  setLanguage: (language) => set({ language }),
+  setLanguage: (language) => set({ language: normalizeLanguage(language) }),
   globalMode: false,
   setGlobalMode: (globalMode) => set({ globalMode }),
   managed: false,
@@ -195,10 +196,12 @@ const createUiSlice: StateCreator<AppStore, [['zustand/persist', unknown]], [], 
   setSelectedGroupId: (selectedGroupId) => set({ selectedGroupId }),
 });
 
+export const APP_STORAGE_NAME = 'phonebook-storage';
+
 /** The global app store (zustand + persist through the backend config). */
 export const useAppStore = create<AppStore>()(
   persist((...args) => ({ ...createSettingsSlice(...args), ...createUiSlice(...args) }), {
-    name: 'phonebook-storage',
+    name: APP_STORAGE_NAME,
     storage: createJSONStorage(() => (isTauri() ? configStorage : localStorage)),
     partialize: (state) => ({
       theme: state.theme,
@@ -225,6 +228,10 @@ export const useAppStore = create<AppStore>()(
       externalHideAdDuplicates: state.externalHideAdDuplicates,
     }),
     /** Hydration is asynchronous (reading config.json over IPC) — started from App. */
+    merge: (persisted, current) => {
+      const saved = persisted as Partial<AppStore> | undefined;
+      return { ...current, ...saved, language: normalizeLanguage(saved?.language ?? current.language) };
+    },
     skipHydration: true,
   }),
 );

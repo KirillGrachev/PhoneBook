@@ -4,9 +4,12 @@ The release-only Tauri overlay selects 29 stock NSIS languages and 24 stock
 WiX cultures. Packaging adds the six remaining NSIS languages in a private
 copy of the NSIS tools and links 11 additional MSIs against the generated
 WiX object. Regular and embedded-profile builds still produce one Russian MSI (using
-the explicit Russian text table) and the original Russian/English NSIS setup. PhoneBook's application interface still offers
-Russian and English; selecting an installer language does not add
-application interface translations.
+the explicit Russian text table) and the original Russian/English NSIS setup.
+The application UI supports the same 35 language codes, selected independently
+in Settings. Choosing an installer language does not override an existing
+application language preference. On a fresh installation the application
+defaults to English until the user selects a language in Settings. No
+installer writes or overrides the application configuration.
 
 ## Release layout
 

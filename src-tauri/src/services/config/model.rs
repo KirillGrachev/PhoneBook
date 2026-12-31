@@ -13,6 +13,38 @@ pub(super) fn default_language() -> String {
     "en".to_string()
 }
 
+/// Canonical UI language codes shared with the installer and frontend roster.
+pub(super) fn normalize_language(value: &str) -> String {
+    let tag = value.trim().to_ascii_lowercase();
+    let mut parts = tag.split(['-', '_']);
+    let code = parts.next().unwrap_or_default();
+    let is_script =
+        |part: &str| part.len() == 4 && part.bytes().all(|byte| byte.is_ascii_alphabetic());
+    let is_region = |part: &str| {
+        (part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_alphabetic()))
+            || (part.len() == 3 && part.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let mut region = parts.next();
+    if region.is_some_and(is_script) {
+        region = parts.next();
+    }
+    if code.len() != 2
+        || !code.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || region.is_some_and(|part| !is_region(part))
+        || parts.next().is_some()
+    {
+        return default_language();
+    }
+    match code {
+        "az" | "be" | "bg" | "cs" | "da" | "de" | "el" | "en" | "es" | "et" | "fi" | "fr"
+        | "ga" | "hr" | "hu" | "hy" | "it" | "ka" | "kk" | "ky" | "lt" | "lv" | "mt" | "nl"
+        | "pl" | "pt" | "ro" | "ru" | "sk" | "sl" | "sv" | "tg" | "tk" | "uk" | "uz" => {
+            code.to_string()
+        }
+        _ => default_language(),
+    }
+}
+
 fn default_sync_interval() -> u32 {
     24
 }
