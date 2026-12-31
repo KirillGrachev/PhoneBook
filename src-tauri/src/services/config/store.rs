@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use getrandom::getrandom;
 use sha2::{Digest, Sha256};
@@ -32,7 +32,134 @@ const CONFIG_FILE: &str = "config.json";
 pub(crate) const KEYRING_SERVICE: &str = "kmaruda-phonebook";
 
 // Serialize config changes and credential reads/writes; no LDAP I/O under this guard.
-static CONFIG_CREDENTIAL_LOCK: Mutex<()> = Mutex::new(());
+static CONFIG_CREDENTIAL_LOCK: LazyLock<Mutex<SyncRevisions>> =
+    LazyLock::new(|| Mutex::new(SyncRevisions::default()));
+
+/// In-process token for an effective connection captured before LDAP work.
+/// No password, credential hash, or durable ownership information is stored here.
+#[derive(Clone)]
+pub(crate) struct SyncConnection {
+    pub(crate) connection: LdapOrgConfig,
+    revision: u64,
+}
+
+struct DirectorySyncState {
+    test_mode: bool,
+    connections: HashMap<String, SyncConnection>,
+}
+
+#[derive(Default)]
+struct SyncRevisions {
+    next_revision: u64,
+    directories: HashMap<PathBuf, DirectorySyncState>,
+}
+
+impl SyncRevisions {
+    fn next_id(counter: &mut u64) -> Result<u64, AppError> {
+        *counter = counter
+            .checked_add(1)
+            .ok_or_else(|| AppError::Internal("LDAP sync revision exhausted".into()))?;
+        Ok(*counter)
+    }
+
+    /// Plan an observation without changing the state. During save the plan is
+    /// installed only after the new effective configuration is committed.
+    fn plan(&self, dir: &Path, config: &AppConfig) -> Result<(DirectorySyncState, u64), AppError> {
+        let previous = self.directories.get(dir);
+        let mut next = self.next_revision;
+        let mut connections = HashMap::with_capacity(config.ldap_configs.len());
+        for connection in &config.ldap_configs {
+            let known = previous
+                .filter(|state| state.test_mode == config.test_mode)
+                .and_then(|state| state.connections.get(&connection.organization))
+                .filter(|saved| same_connection(&saved.connection, connection));
+            let revision = match known {
+                Some(saved) => saved.revision,
+                None => Self::next_id(&mut next)?,
+            };
+            if connections
+                .insert(
+                    connection.organization.clone(),
+                    SyncConnection {
+                        connection: connection.clone(),
+                        revision,
+                    },
+                )
+                .is_some()
+            {
+                return Err(AppError::Config("Duplicate LDAP organization".into()));
+            }
+        }
+        Ok((
+            DirectorySyncState {
+                test_mode: config.test_mode,
+                connections,
+            },
+            next,
+        ))
+    }
+
+    fn install(&mut self, dir: &Path, plan: (DirectorySyncState, u64)) {
+        let (state, next) = plan;
+        self.next_revision = next;
+        self.directories.insert(dir.to_path_buf(), state);
+    }
+
+    fn observe(&mut self, dir: &Path, config: &AppConfig) -> Result<(), AppError> {
+        match self.plan(dir, config) {
+            Ok(plan) => {
+                self.install(dir, plan);
+                Ok(())
+            }
+            Err(error) => {
+                // An ambiguous/unreadable observed state cannot establish
+                // continuity even if the next read returns an old identity.
+                self.invalidate(dir);
+                Err(error)
+            }
+        }
+    }
+
+    fn invalidate(&mut self, dir: &Path) {
+        self.directories.remove(dir);
+    }
+
+    fn current(&self, dir: &Path, requested: &SyncConnection) -> bool {
+        self.directories
+            .get(dir)
+            .filter(|state| !state.test_mode)
+            .and_then(|state| state.connections.get(&requested.connection.organization))
+            .is_some_and(|saved| {
+                saved.revision == requested.revision
+                    && same_connection(&saved.connection, &requested.connection)
+            })
+    }
+
+    /// A validated keyring mutation may take effect even if its API returns an
+    /// error. Invalidate the affected token before invoking it, while still
+    /// under the config/credential lock. Rejected drafts never reach this step.
+    fn mutate_credential<T>(
+        &mut self,
+        dir: &Path,
+        config: &AppConfig,
+        connection: &LdapOrgConfig,
+        mutate: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.observe(dir, config)?;
+        if requires_password(connection) {
+            let saved = self
+                .directories
+                .get_mut(dir)
+                .and_then(|state| state.connections.get_mut(&connection.organization))
+                .filter(|saved| same_connection(&saved.connection, connection))
+                .ok_or_else(|| {
+                    AppError::Validation("LDAP connection identity does not match".into())
+                })?;
+            saved.revision = Self::next_id(&mut self.next_revision)?;
+        }
+        mutate()
+    }
+}
 
 const MAX_EXTERNAL_PATHS: usize = 100;
 const MAX_EXTERNAL_PATH_CHARS: usize = 4096;
@@ -49,6 +176,16 @@ impl ConfigStore {
     /// corrupted -> `.corrupt` backup and default values (without wiping the DB:
     /// the contact cache survives the config problem).
     pub fn load(dir: &Path) -> Result<AppConfig, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let mut config = Self::load_effective(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        Self::attach_password_flags(&mut config);
+        Ok(config)
+    }
+
+    fn load_effective(dir: &Path) -> Result<AppConfig, AppError> {
         let path = Self::config_path(dir);
         let plaintext_on_disk = Self::is_plaintext(&path)?;
         let mut config = Self::load_from_disk(&path)?;
@@ -74,7 +211,6 @@ impl ConfigStore {
         if let Some(profile) = super::embedded::profile() {
             apply_managed(&mut config, profile);
         }
-        Self::attach_password_flags(&mut config);
         Ok(config)
     }
 
@@ -168,11 +304,11 @@ impl ConfigStore {
     /// Configuration validation and atomic save.
     /// Returns the saved configuration (with up-to-date `hasPassword`).
     pub fn save(dir: &Path, request: SaveConfigRequest) -> Result<AppConfig, AppError> {
-        let _guard = CONFIG_CREDENTIAL_LOCK
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
             .lock()
             .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
         let path = Self::config_path(dir);
-        let previous = Self::load_from_disk(&path)?;
+        let previous = Self::load_from_disk(&path).inspect_err(|_| revisions.invalidate(dir))?;
 
         let ldap_configs = validate_orgs(request.ldap_configs)?;
         let org_groups = validate_org_groups(request.org_groups)?;
@@ -220,7 +356,16 @@ impl ConfigStore {
             apply_managed(&mut config, profile);
         }
 
+        let mut previous_effective = previous.clone();
+        if let Some(profile) = super::embedded::profile() {
+            apply_managed(&mut previous_effective, profile);
+        }
+        // A malformed legacy input can still be repaired by a valid save.
+        // If it cannot be observed unambiguously, discard its old tokens.
+        let _ = revisions.observe(dir, &previous_effective);
+        let plan = revisions.plan(dir, &config)?;
         Self::write_atomic(&path, &config)?;
+        revisions.install(dir, plan);
 
         // Only after the config is committed, discard credentials tied to
         // removed or changed connections. Legacy name-only keys are never read.
@@ -350,47 +495,81 @@ impl ConfigStore {
         }
     }
 
-    /// Find a requested connection in the effective saved config. A display
-    /// name by itself never authorizes reuse of an existing credential.
-    fn matching_saved_connection(
-        dir: &Path,
-        org: LdapOrgInput,
-    ) -> Result<Option<LdapOrgConfig>, AppError> {
-        let requested = validate_orgs(vec![org])?.remove(0);
-        Self::matching_saved_identity(dir, &requested)
-    }
-
-    fn matching_saved_identity(
-        dir: &Path,
-        requested: &LdapOrgConfig,
-    ) -> Result<Option<LdapOrgConfig>, AppError> {
+    fn effective_on_disk(dir: &Path) -> Result<AppConfig, AppError> {
         let mut current = Self::load_from_disk(&Self::config_path(dir))?;
         if let Some(profile) = super::embedded::profile() {
             apply_managed(&mut current, profile);
         }
-        Ok(find_saved_identity(&current.ldap_configs, requested).cloned())
+        Ok(current)
     }
 
-    /// Run a synchronous cache commit only while its captured connection is
-    /// still configured. Uses the same lock as save(), so a settings change
-    /// cannot slip between this check and the SQL transaction. The caller must
-    /// not perform network I/O or call back into ConfigStore under this lock.
-    pub(crate) fn with_current_sync_connection<T>(
-        dir: &Path,
-        requested: &LdapOrgConfig,
-        commit: impl FnOnce() -> Result<T, AppError>,
-    ) -> Result<Option<T>, AppError> {
-        let _guard = CONFIG_CREDENTIAL_LOCK
+    /// Capture the effective configuration and its revision tokens together,
+    /// before password lookup or any network operation starts. This only
+    /// tracks observed changes in this process, not persistent cache ownership.
+    pub(crate) fn sync_snapshot(dir: &Path) -> Result<(AppConfig, Vec<SyncConnection>), AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
             .lock()
             .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
-        let mut current = Self::load_from_disk(&Self::config_path(dir))?;
-        if let Some(profile) = super::embedded::profile() {
-            apply_managed(&mut current, profile);
-        }
-        if current.test_mode || find_saved_identity(&current.ldap_configs, requested).is_none() {
+        let config = Self::load_effective(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &config)?;
+        let state = revisions
+            .directories
+            .get(dir)
+            .ok_or_else(|| AppError::Internal("LDAP sync revision missing".into()))?;
+        let connections = config
+            .ldap_configs
+            .iter()
+            .map(|org| {
+                state
+                    .connections
+                    .get(&org.organization)
+                    .cloned()
+                    .ok_or_else(|| AppError::Internal("LDAP sync revision missing".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((config, connections))
+    }
+
+    /// Run a synchronous cache commit only while its captured connection and
+    /// revision remain current. The same guard as save() prevents changes
+    /// between this check and SQL. No LDAP I/O or ConfigStore re-entry here.
+    pub(crate) fn with_current_sync_connection<T>(
+        dir: &Path,
+        requested: &SyncConnection,
+        commit: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<Option<T>, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let current = Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &current)?;
+        if !revisions.current(dir, requested) {
             return Ok(None);
         }
         commit().map(Some)
+    }
+
+    pub(crate) fn password_for_sync_connection(
+        dir: &Path,
+        requested: &SyncConnection,
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
+        Self::password_for_sync_connection_with(dir, requested, Self::read_password)
+    }
+
+    fn password_for_sync_connection_with(
+        dir: &Path,
+        requested: &SyncConnection,
+        read: impl FnOnce(&LdapOrgConfig) -> Result<Option<Zeroizing<String>>, AppError>,
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let current = Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &current)?;
+        if !revisions.current(dir, requested) {
+            return Err(AppError::Validation("LDAP sync connection changed".into()));
+        }
+        read(&requested.connection)
     }
 
     pub fn password_for_diagnostic(
@@ -405,21 +584,26 @@ impl ConfigStore {
         dir: &Path,
         requested: &LdapOrgConfig,
     ) -> Result<Option<Zeroizing<String>>, AppError> {
-        let _guard = CONFIG_CREDENTIAL_LOCK
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
             .lock()
             .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
-        let Some(saved) = Self::matching_saved_identity(dir, requested)? else {
-            // A stale sync snapshot or unsaved diagnostic may not borrow a
-            // password belonging to the current connection.
+        let current = Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+        revisions.observe(dir, &current)?;
+        let Some(saved) = find_saved_identity(&current.ldap_configs, requested) else {
+            // An unsaved diagnostic may not borrow a password belonging to a
+            // different current connection.
             return Err(AppError::Validation(
                 "Save the LDAP connection before using its saved password".into(),
             ));
         };
-        if saved.use_integrated_auth || saved.bind_dn.as_ref().is_none_or(|dn| dn.trim().is_empty())
-        {
+        Self::read_password(saved)
+    }
+
+    fn read_password(saved: &LdapOrgConfig) -> Result<Option<Zeroizing<String>>, AppError> {
+        if !requires_password(saved) {
             return Ok(None);
         }
-        read_bound_password(&saved, |user| {
+        read_bound_password(saved, |user| {
             let entry = keyring::Entry::new(KEYRING_SERVICE, user)
                 .map_err(|_| AppError::Config("Credential store unavailable".into()))?;
             match entry.get_password() {
@@ -438,7 +622,7 @@ impl ConfigStore {
         password: Option<Zeroizing<String>>,
         org: Option<LdapOrgInput>,
     ) -> Result<(), AppError> {
-        let _guard = CONFIG_CREDENTIAL_LOCK
+        let mut revisions = CONFIG_CREDENTIAL_LOCK
             .lock()
             .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
         let organization = crate::services::tokens::collapse_spaces(organization.trim());
@@ -452,33 +636,38 @@ impl ConfigStore {
             let requested = org.ok_or_else(|| {
                 AppError::Validation("Save the LDAP connection before saving its password".into())
             })?;
-            let saved = Self::matching_saved_connection(dir, requested)?.ok_or_else(|| {
-                AppError::Validation("Save the LDAP connection before saving its password".into())
-            })?;
-            if saved.organization != organization
-                || saved.use_integrated_auth
-                || saved.bind_dn.as_ref().is_none_or(|dn| dn.trim().is_empty())
-            {
+            let requested = validate_orgs(vec![requested])?.remove(0);
+            let current =
+                Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
+            let saved =
+                find_saved_identity(&current.ldap_configs, &requested).ok_or_else(|| {
+                    AppError::Validation(
+                        "Save the LDAP connection before saving its password".into(),
+                    )
+                })?;
+            if saved.organization != organization || !requires_password(saved) {
                 return Err(AppError::Validation(
                     "LDAP connection identity does not match".into(),
                 ));
             }
-            Self::entry(&saved)?
-                .set_password(&password)
-                .map_err(|_| AppError::Config("Could not save the LDAP password".into()))?;
+            let entry = Self::entry(saved)?;
+            revisions.mutate_credential(dir, &current, saved, || {
+                entry
+                    .set_password(&password)
+                    .map_err(|_| AppError::Config("Could not save the LDAP password".into()))
+            })?;
         } else {
             // Clear for the persisted connection, even if the UI has a rejected
             // edit. Explicit clear also removes the old name-only key, unread.
-            let mut current = Self::load_from_disk(&Self::config_path(dir))?;
-            if let Some(profile) = super::embedded::profile() {
-                apply_managed(&mut current, profile);
-            }
+            let current =
+                Self::effective_on_disk(dir).inspect_err(|_| revisions.invalidate(dir))?;
             if let Some(saved) = current
                 .ldap_configs
                 .iter()
                 .find(|saved| saved.organization == organization)
             {
-                Self::delete_entry(Self::entry(saved)?)?;
+                let entry = Self::entry(saved)?;
+                revisions.mutate_credential(dir, &current, saved, || Self::delete_entry(entry))?;
             }
             let legacy = keyring::Entry::new(KEYRING_SERVICE, &format!("ldap:{organization}"))
                 .map_err(|_| AppError::Config("Credential store unavailable".into()))?;
@@ -486,6 +675,14 @@ impl ConfigStore {
         }
         Ok(())
     }
+}
+
+fn requires_password(connection: &LdapOrgConfig) -> bool {
+    !connection.use_integrated_auth
+        && connection
+            .bind_dn
+            .as_ref()
+            .is_some_and(|dn| !dn.trim().is_empty())
 }
 
 /// Credentials belong to the exact configuration, not merely its display name.
@@ -767,16 +964,30 @@ mod tests {
         // A simulated fetch owns only its snapshot while awaiting the gate;
         // the settings save takes place before either successful rows or an
         // error are committed. No network or real credential store is used.
-        for change in ["endpoint", "remove", "test-mode", "unrelated"] {
+        for change in [
+            "endpoint",
+            "remove",
+            "test-mode",
+            "unrelated",
+            "endpoint-aba",
+            "remove-readd",
+            "test-mode-aba",
+            "other-org",
+        ] {
             let dir = size_test_dir();
             let saved = synthetic_connection();
+            let mut other = saved.clone();
+            other.organization = "Other fixture".into();
             let mut config = AppConfig::default();
-            config.ldap_configs.push(saved.clone());
+            config.ldap_configs.extend([saved.clone(), other.clone()]);
             ConfigStore::write_atomic(&dir.join(CONFIG_FILE), &config).unwrap();
+            let (_, snapshots) = ConfigStore::sync_snapshot(&dir).unwrap();
+            let snapshot = snapshots[0].clone();
+            let other_snapshot = snapshots[1].clone();
             let db = Db::open_in_memory().unwrap();
             let task_db = db.clone();
             let task_dir = dir.clone();
-            let task_org = saved.clone();
+            let task_org = snapshot.clone();
             let (fetch_started, started) = oneshot::channel();
             let (release_fetch, released) = oneshot::channel();
             let completion = tokio::spawn(async move {
@@ -808,12 +1019,18 @@ mod tests {
                     };
                     let result =
                         ConfigStore::with_current_sync_connection(&task_dir, &task_org, || {
-                            task_db.replace_org_users_deferred(&task_org.organization, &[record])
+                            task_db.replace_org_users_deferred(
+                                &task_org.connection.organization,
+                                &[record],
+                            )
                         })
                         .unwrap();
                     let failure =
                         ConfigStore::with_current_sync_connection(&task_dir, &task_org, || {
-                            task_db.set_sync_error_deferred(&task_org.organization, "fixture")
+                            task_db.set_sync_error_deferred(
+                                &task_org.connection.organization,
+                                "fixture",
+                            )
                         })
                         .unwrap();
                     (result, failure)
@@ -824,18 +1041,23 @@ mod tests {
 
             started.await.unwrap();
             let mut changed = saved.clone();
-            if change == "endpoint" {
+            let mut changed_other = other.clone();
+            if matches!(change, "endpoint" | "endpoint-aba") {
                 changed.ldap_url = "ldaps://other.invalid".into();
             }
-            let orgs = if change == "remove" {
-                vec![]
+            if change == "other-org" {
+                changed_other.ldap_url = "ldaps://second-change.invalid".into();
+            }
+            let orgs = if matches!(change, "remove" | "remove-readd") {
+                vec![changed_other]
             } else {
-                vec![changed]
+                vec![changed, changed_other]
             };
             let request: SaveConfigRequest = serde_json::from_value(serde_json::json!({
                 "ldapConfigs": orgs,
-                "testMode": change == "test-mode",
-                "theme": "light"
+                "testMode": matches!(change, "test-mode" | "test-mode-aba"),
+                "theme": "light",
+                "language": "de"
             }))
             .unwrap();
             let save_dir = dir.clone();
@@ -843,10 +1065,45 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            if matches!(change, "endpoint-aba" | "remove-readd" | "test-mode-aba") {
+                let request = serde_json::from_value(serde_json::json!({
+                    "ldapConfigs": [saved.clone(), other.clone()],
+                    "testMode": false,
+                    "theme": "light",
+                    "language": "de"
+                }))
+                .unwrap();
+                let save_dir = dir.clone();
+                tokio::task::spawn_blocking(move || ConfigStore::save(&save_dir, request))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (_, after) = ConfigStore::sync_snapshot(&dir).unwrap();
+                assert!(after[0].revision > snapshot.revision, "{change}");
+                assert!(same_connection(&after[0].connection, &snapshot.connection));
+            }
+            let expected_current = matches!(change, "unrelated" | "other-org");
+            let mut read_called = false;
+            let password_result =
+                ConfigStore::password_for_sync_connection_with(&dir, &snapshot, |_| {
+                    read_called = true;
+                    Ok(None)
+                });
+            assert_eq!(read_called, expected_current, "{change}");
+            assert_eq!(password_result.is_ok(), expected_current, "{change}");
+            // Changes to the first organization must not revoke the other one.
+            let other_current = !matches!(change, "other-org" | "test-mode" | "test-mode-aba");
+            assert_eq!(
+                ConfigStore::with_current_sync_connection(&dir, &other_snapshot, || Ok(()))
+                    .unwrap()
+                    .is_some(),
+                other_current,
+                "{change}"
+            );
             release_fetch.send(()).unwrap();
             let (rows, failure) = completion.await.unwrap();
             let metadata = db.sync_meta().unwrap();
-            if change == "unrelated" {
+            if expected_current {
                 assert_eq!(rows, Some(1));
                 assert_eq!(failure, Some(()));
                 assert_eq!(metadata.len(), 1);
@@ -861,6 +1118,165 @@ mod tests {
             }
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[cfg(not(feature = "embedded-config"))]
+    #[test]
+    fn credential_mutation_revokes_only_its_connection_even_on_ambiguous_failure() {
+        let dir = size_test_dir();
+        let saved = synthetic_connection();
+        let mut other = saved.clone();
+        other.organization = "Other fixture".into();
+        let mut config = AppConfig::default();
+        config.ldap_configs.extend([saved.clone(), other]);
+        ConfigStore::write_atomic(&dir.join(CONFIG_FILE), &config).unwrap();
+        let (_, before) = ConfigStore::sync_snapshot(&dir).unwrap();
+
+        // The rejected request cannot reach the keyring or revoke the token.
+        assert!(ConfigStore::set_password_for_connection(
+            &dir,
+            &saved.organization,
+            Some(Zeroizing::new("   ".into())),
+            None,
+        )
+        .is_err());
+        assert!(
+            ConfigStore::with_current_sync_connection(&dir, &before[0], || Ok(()))
+                .unwrap()
+                .is_some()
+        );
+
+        for failed in [true, false] {
+            let (_, active) = ConfigStore::sync_snapshot(&dir).unwrap();
+            let mut mutation_called = false;
+            {
+                let mut revisions = CONFIG_CREDENTIAL_LOCK.lock().unwrap();
+                let current = ConfigStore::effective_on_disk(&dir).unwrap();
+                let effective = find_saved_identity(&current.ldap_configs, &saved).unwrap();
+                let result = revisions.mutate_credential(&dir, &current, effective, || {
+                    mutation_called = true;
+                    if failed {
+                        Err(AppError::Config("mock ambiguous keyring write".into()))
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(result.is_err(), failed);
+            }
+            assert!(mutation_called);
+            assert!(
+                ConfigStore::with_current_sync_connection(&dir, &active[0], || Ok(()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                ConfigStore::with_current_sync_connection(&dir, &active[1], || Ok(()))
+                    .unwrap()
+                    .is_some()
+            );
+            let (_, refreshed) = ConfigStore::sync_snapshot(&dir).unwrap();
+            assert!(refreshed[0].revision > active[0].revision);
+            assert_eq!(refreshed[1].revision, before[1].revision);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(not(feature = "embedded-config"))]
+    #[test]
+    fn rejected_configuration_save_does_not_revoke_sync_revision() {
+        let dir = size_test_dir();
+        let saved = synthetic_connection();
+        let mut config = AppConfig::default();
+        config.ldap_configs.push(saved.clone());
+        ConfigStore::write_atomic(&dir.join(CONFIG_FILE), &config).unwrap();
+        let (_, before) = ConfigStore::sync_snapshot(&dir).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "ldapConfigs": [saved.clone(), saved.clone()]
+        }))
+        .unwrap();
+        assert!(ConfigStore::save(&dir, request).is_err());
+        assert!(
+            ConfigStore::with_current_sync_connection(&dir, &before[0], || Ok(()))
+                .unwrap()
+                .is_some()
+        );
+
+        // The second request validates but cannot be persisted: encrypted
+        // configuration has a bounded size. Its revision plan must not commit.
+        let mut changed = saved;
+        changed.ldap_url = "ldaps://other.invalid".into();
+        let request = serde_json::from_value(serde_json::json!({
+            "ldapConfigs": [changed],
+            "savedContactIds": ["x".repeat(crypto::MAX_PLAINTEXT_BYTES + 1)]
+        }))
+        .unwrap();
+        assert!(ConfigStore::save(&dir, request).is_err());
+        assert!(
+            ConfigStore::with_current_sync_connection(&dir, &before[0], || Ok(()))
+                .unwrap()
+                .is_some()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_observed_config_cannot_restore_an_old_revision() {
+        let dir = Path::new("synthetic-config-dir");
+        let connection = synthetic_connection();
+        let mut config = AppConfig::default();
+        config.ldap_configs.push(connection.clone());
+        let mut revisions = SyncRevisions::default();
+        revisions.observe(dir, &config).unwrap();
+        let before = revisions.directories[dir].connections[&connection.organization].clone();
+        config.ldap_configs.push(connection.clone());
+        assert!(revisions.observe(dir, &config).is_err());
+        let _ = config.ldap_configs.pop();
+        revisions.observe(dir, &config).unwrap();
+        assert!(!revisions.current(dir, &before));
+        let after = &revisions.directories[dir].connections[&connection.organization];
+        assert!(after.revision > before.revision);
+    }
+
+    #[test]
+    fn inactive_password_storage_does_not_revoke_integrated_auth_revision() {
+        let dir = Path::new("synthetic-config-dir");
+        let mut connection = synthetic_connection();
+        connection.use_integrated_auth = true;
+        let mut config = AppConfig::default();
+        config.ldap_configs.push(connection.clone());
+        let mut revisions = SyncRevisions::default();
+        revisions.observe(dir, &config).unwrap();
+        let before = revisions.directories[dir].connections[&connection.organization].clone();
+        let mut mutation_called = false;
+        revisions
+            .mutate_credential(dir, &config, &connection, || {
+                mutation_called = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(mutation_called);
+        assert!(revisions.current(dir, &before));
+    }
+
+    #[cfg(feature = "embedded-config")]
+    #[test]
+    fn managed_overlay_ignored_draft_does_not_revoke_sync_revision() {
+        let dir = size_test_dir();
+        ConfigStore::write_atomic(&dir.join(CONFIG_FILE), &AppConfig::default()).unwrap();
+        let (_, before) = ConfigStore::sync_snapshot(&dir).unwrap();
+        assert!(!before.is_empty());
+        let request = serde_json::from_value(serde_json::json!({
+            "ldapConfigs": [synthetic_connection()], "theme": "light", "language": "de"
+        }))
+        .unwrap();
+        ConfigStore::save(&dir, request).unwrap();
+        let (_, after) = ConfigStore::sync_snapshot(&dir).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            assert!(same_connection(&old.connection, &new.connection));
+            assert_eq!(old.revision, new.revision);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

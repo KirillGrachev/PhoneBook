@@ -21,7 +21,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
 
 use crate::error::AppError;
-use crate::services::config::{AppConfig, ConfigStore, LdapOrgConfig};
+use crate::services::config::{store::SyncConnection, AppConfig, ConfigStore};
 use crate::services::db::Db;
 use crate::services::ldap::{self, DirectoryCredentials};
 use crate::services::{external, policy, records};
@@ -215,9 +215,10 @@ impl SyncManager {
     async fn run_inner(&self, app: &AppHandle, force: bool) -> Result<(), AppError> {
         let state = app.state::<AppState>().inner().clone();
         let config_dir = state.config_dir.clone();
-        let config = tokio::task::spawn_blocking(move || ConfigStore::load(&config_dir))
-            .await
-            .map_err(|e| AppError::Internal(format!("загрузка конфигурации: {e}")))??;
+        let (config, connections) =
+            tokio::task::spawn_blocking(move || ConfigStore::sync_snapshot(&config_dir))
+                .await
+                .map_err(|e| AppError::Internal(format!("загрузка конфигурации: {e}")))??;
 
         if config.test_mode {
             info!("тестовый режим: синхронизация с AD пропущена");
@@ -229,10 +230,9 @@ impl SyncManager {
         spawn_refresh_external(state.db.clone(), config.clone()).await;
         self.mark_external_refreshed(&config.external_phonebook_paths);
 
-        let orgs: Vec<&LdapOrgConfig> = config
-            .ldap_configs
+        let orgs: Vec<&SyncConnection> = connections
             .iter()
-            .filter(|org| policy::is_configured(org))
+            .filter(|snapshot| policy::is_configured(&snapshot.connection))
             .collect();
 
         if orgs.is_empty() {
@@ -289,12 +289,13 @@ impl SyncManager {
         &self,
         app: &AppHandle,
         state: &AppState,
-        org: &LdapOrgConfig,
+        snapshot: &SyncConnection,
         force: bool,
         connect_timeout_secs: u32,
         operation_timeout_secs: u32,
     ) {
         let db = &state.db;
+        let org = &snapshot.connection;
         let name = org.organization.clone();
         emit(
             app,
@@ -318,7 +319,7 @@ impl SyncManager {
                 .find(|meta| meta.organization == meta_name),
             Err(e) => {
                 let error = AppError::Internal(format!("sync_meta: {e}"));
-                report_failure(app, state, org, &error).await;
+                report_failure(app, state, snapshot, &error).await;
                 self.set_org_running(&name, false);
                 return;
             }
@@ -341,22 +342,22 @@ impl SyncManager {
 
         // Own the password only while LDAP fetch/retry is active.
         let fetched = {
-            let saved_connection = org.clone();
+            let saved_connection = snapshot.clone();
             let config_dir = state.config_dir.clone();
             let password = match tokio::task::spawn_blocking(move || {
-                ConfigStore::password_for_saved_identity(&config_dir, &saved_connection)
+                ConfigStore::password_for_sync_connection(&config_dir, &saved_connection)
             })
             .await
             {
                 Ok(Ok(password)) => password,
                 Ok(Err(error)) => {
-                    report_failure(app, state, org, &error).await;
+                    report_failure(app, state, snapshot, &error).await;
                     self.set_org_running(&name, false);
                     return;
                 }
                 Err(error) => {
                     let error = AppError::Internal(format!("keyring: {error}"));
-                    report_failure(app, state, org, &error).await;
+                    report_failure(app, state, snapshot, &error).await;
                     self.set_org_running(&name, false);
                     return;
                 }
@@ -416,7 +417,7 @@ impl SyncManager {
                 let db_write = db.clone();
                 let write_name = name.clone();
                 let config_dir = state.config_dir.clone();
-                let saved_connection = org.clone();
+                let saved_connection = snapshot.clone();
                 let finish_app = app.clone();
                 let write_result = tokio::task::spawn_blocking(move || {
                     ConfigStore::with_current_sync_connection(
@@ -445,14 +446,14 @@ impl SyncManager {
                 match write_result {
                     Ok(Ok(Some(_))) => {}
                     Ok(Ok(None)) => info!("Discarded sync result for changed configuration"),
-                    Ok(Err(e)) => report_failure(app, state, org, &e).await,
+                    Ok(Err(e)) => report_failure(app, state, snapshot, &e).await,
                     Err(e) => {
                         let error = AppError::Internal(format!("db write: {e}"));
-                        report_failure(app, state, org, &error).await;
+                        report_failure(app, state, snapshot, &error).await;
                     }
                 }
             }
-            Err(e) => report_failure(app, state, org, &e).await,
+            Err(e) => report_failure(app, state, snapshot, &e).await,
         }
 
         self.set_org_running(&name, false);
@@ -591,21 +592,26 @@ fn emit(app: &AppHandle, event: SyncEvent) {
     }
 }
 
-async fn report_failure(app: &AppHandle, state: &AppState, org: &LdapOrgConfig, error: &AppError) {
+async fn report_failure(
+    app: &AppHandle,
+    state: &AppState,
+    snapshot: &SyncConnection,
+    error: &AppError,
+) {
     let finish_app = app.clone();
     let config_dir = state.config_dir.clone();
-    let saved_connection = org.clone();
+    let saved_connection = snapshot.clone();
     let db_err = state.db.clone();
     let msg_err = error.to_string();
     let code = error.code().to_string();
     let write_result = tokio::task::spawn_blocking(move || {
         ConfigStore::with_current_sync_connection(&config_dir, &saved_connection, || {
-            warn!(organization = %saved_connection.organization, error = %msg_err, "LDAP sync failed");
-            let result = db_err.set_sync_error_deferred(&saved_connection.organization, &code);
+            warn!(organization = %saved_connection.connection.organization, error = %msg_err, "LDAP sync failed");
+            let result = db_err.set_sync_error_deferred(&saved_connection.connection.organization, &code);
             emit(
                 &finish_app,
                 SyncEvent::Error {
-                    organization: saved_connection.organization.clone(),
+                    organization: saved_connection.connection.organization.clone(),
                     message: code.clone(),
                     code,
                 },
