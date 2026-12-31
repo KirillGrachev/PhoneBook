@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use ldap3::{ResultEntry, SearchEntry};
 
+use crate::error::AppError;
+
 use super::model::RawUser;
 
 pub(super) fn non_empty(value: &str) -> Option<&str> {
@@ -24,8 +26,41 @@ pub(super) fn attr_ci(entry: &SearchEntry, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(super) fn map_entry(raw: ResultEntry) -> RawUser {
+/// LDAP attributes may be represented as UTF-8 strings or raw bytes. A
+/// scalar attribute must appear exactly once across both maps.
+pub(super) fn single_attribute_bytes<'a>(
+    entry: &'a SearchEntry,
+    name: &str,
+) -> Result<Option<&'a [u8]>, ()> {
+    let mut values = entry
+        .attrs
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .flat_map(|(_, values)| values.iter().map(|value| value.as_bytes()))
+        .chain(
+            entry
+                .bin_attrs
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .flat_map(|(_, values)| values.iter().map(Vec::as_slice)),
+        );
+    let first = values.next();
+    if values.next().is_some() {
+        Err(())
+    } else {
+        Ok(first)
+    }
+}
+
+pub(super) fn map_entry(raw: ResultEntry) -> Result<RawUser, AppError> {
     let entry = SearchEntry::construct(raw);
+    let usn_changed = single_attribute_bytes(&entry, "uSNChanged")
+        .map_err(|_| AppError::LdapProtocol("Ambiguous LDAP uSNChanged attribute".into()))?
+        .map(|value| {
+            decode_usn_changed(value)
+                .ok_or_else(|| AppError::LdapProtocol("Invalid LDAP uSNChanged attribute".into()))
+        })
+        .transpose()?;
 
     // We normalize attribute names to lower case.
     let attrs: HashMap<String, Vec<String>> = entry
@@ -48,8 +83,7 @@ pub(super) fn map_entry(raw: ResultEntry) -> RawUser {
             .map(str::to_string)
     };
     // ldap3 puts a value into bin_attrs only if it is NOT valid UTF-8.
-    // uSNChanged (8 bytes, often < 0x80) and sometimes objectGUID land in attrs —
-    // return the original bytes via as_bytes().
+    // Binary GUID and avatar values can land in attrs; recover their bytes.
     let binary = |name: &str| -> Option<Vec<u8>> {
         if let Some(value) = bins.get(name).and_then(|values| values.first()) {
             return Some(value.clone());
@@ -66,9 +100,7 @@ pub(super) fn map_entry(raw: ResultEntry) -> RawUser {
         .and_then(decode_object_guid)
         .unwrap_or_else(|| format!("dn:{dn}"));
 
-    let usn_changed = binary("usnchanged").as_deref().and_then(decode_usn_changed);
-
-    RawUser {
+    Ok(RawUser {
         dn,
         object_guid,
         sam_account_name: text("samaccountname"),
@@ -90,7 +122,7 @@ pub(super) fn map_entry(raw: ResultEntry) -> RawUser {
         user_account_control: text("useraccountcontrol").and_then(|value| value.parse().ok()),
         usn_changed,
         photo: binary("thumbnailphoto").and_then(normalize_photo),
-    }
+    })
 }
 
 /// Upper bound for a stored avatar (AD `thumbnailPhoto` is meant to be small).
@@ -128,12 +160,17 @@ pub fn decode_object_guid(bytes: &[u8]) -> Option<String> {
     ))
 }
 
-/// `uSNChanged` is an 8-byte big-endian integer.
-pub fn decode_usn_changed(bytes: &[u8]) -> Option<i64> {
-    if bytes.len() != 8 {
+/// AD LargeInteger-valued uSNChanged/highestCommittedUSN use LDAP INTEGER
+/// decimal text (RFC 4517), not an eight-byte binary integer.
+pub(super) fn decode_usn_changed(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty()
+        || bytes.len() > 19
+        || !bytes.iter().all(u8::is_ascii_digit)
+        || (bytes.len() > 1 && bytes[0] == b'0')
+    {
         return None;
     }
-    Some(i64::from_be_bytes(bytes.try_into().ok()?))
+    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -158,9 +195,51 @@ mod tests {
 
     #[test]
     fn decodes_usn_changed() {
-        let bytes = 0x0000_0001_0000_0002_i64.to_be_bytes();
-        assert_eq!(decode_usn_changed(&bytes), Some(0x0000_0001_0000_0002));
-        assert_eq!(decode_usn_changed(&[0; 7]), None);
+        assert_eq!(decode_usn_changed(b"0"), Some(0));
+        assert_eq!(decode_usn_changed(b"12345678"), Some(12_345_678));
+        assert_eq!(decode_usn_changed(b"9223372036854775807"), Some(i64::MAX));
+        for bad in [
+            b"".as_slice(),
+            b"01",
+            b"-1",
+            b"+1",
+            b" 1",
+            b"1 ",
+            b"9223372036854775808",
+            &[0; 8],
+            &[0xff; 8],
+        ] {
+            assert!(decode_usn_changed(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn usn_attribute_does_not_accept_ambiguous_values() {
+        let mut entry = SearchEntry {
+            dn: String::new(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::new(),
+        };
+        entry
+            .attrs
+            .insert("uSNChanged".into(), vec!["12345678".into()]);
+        assert_eq!(
+            single_attribute_bytes(&entry, "usnchanged")
+                .unwrap()
+                .and_then(decode_usn_changed),
+            Some(12_345_678)
+        );
+        entry
+            .bin_attrs
+            .insert("USNCHANGED".into(), vec![b"42".to_vec()]);
+        assert!(single_attribute_bytes(&entry, "usnchanged").is_err());
+        entry.attrs.clear();
+        assert_eq!(
+            single_attribute_bytes(&entry, "usnchanged")
+                .unwrap()
+                .and_then(decode_usn_changed),
+            Some(42)
+        );
     }
 
     #[test]

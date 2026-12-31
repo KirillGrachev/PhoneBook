@@ -2545,3 +2545,185 @@ fn full_snapshot_skip_respects_shared_company_display_variant() {
     let unchanged = full_match::unchanged_full_rows(&tx, source_id, &rows).unwrap();
     assert_eq!(unchanged.len(), 2);
 }
+
+#[test]
+fn legacy_cursor_migration_preserves_rows_and_never_reuses_old_number() {
+    use crate::services::directory_cursor::{DirectoryCommit, DirectoryIdentity};
+    let bogus = i64::from_be_bytes(*b"12345678");
+    // A standalone in-memory fixture with the old v6 tables only.
+    let old_conn = rusqlite::Connection::open_in_memory().unwrap();
+    old_conn.execute_batch(schema::CREATE_SCHEMA).unwrap();
+    old_conn.pragma_update(None, "user_version", 6).unwrap();
+    old_conn
+        .execute(
+            "INSERT INTO sources(id,name,kind) VALUES(1,'Synthetic directory','ad')",
+            [],
+        )
+        .unwrap();
+    old_conn.execute("INSERT INTO users(object_guid,source_id,display_name,sort_key,usn_changed,updated_at) VALUES('legacy-guid',1,'Old Contact','old contact',?1,0)",[bogus]).unwrap();
+    old_conn
+        .execute(
+            "INSERT INTO sync_meta(source_id,last_usn) VALUES(1,?1)",
+            [bogus],
+        )
+        .unwrap();
+    schema::ensure_schema(&old_conn).unwrap();
+    let version: i64 = old_conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+    let unchanged: i64 = old_conn
+        .query_row(
+            "SELECT usn_changed FROM users WHERE object_guid='legacy-guid'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unchanged, bogus);
+    assert_eq!(
+        old_conn
+            .query_row("SELECT count(*) FROM ad_sync_state", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic directory";
+    let mut old = record("legacy-guid", "Fixture", "Old Contact", "IT", "11");
+    old.usn_changed = Some(bogus);
+    db.replace_org_users(source, &[old]).unwrap();
+    assert!(db.directory_cursor(source).unwrap().is_none());
+    let identity = DirectoryIdentity {
+        digest: [2; 32],
+        watermark: 12_345_678,
+    };
+    let plan = DirectoryCommit::plan([1; 16], None, Some(&identity), false);
+    assert!(plan.full());
+    let mut refresh = record("legacy-guid", "Fixture", "Correct Contact", "IT", "11");
+    refresh.usn_changed = Some(12_345_678);
+    db.apply_directory_selection_deferred(source, &[refresh], &plan)
+        .unwrap();
+    assert_eq!(
+        db.get_by_id("legacy-guid").unwrap().usn_changed,
+        Some(12_345_678)
+    );
+    assert_eq!(db.sync_meta().unwrap()[0].last_usn, None);
+    assert!(db.directory_cursor(source).unwrap().as_ref() == plan.next.as_ref());
+}
+
+#[test]
+fn directory_cursor_commit_uses_pre_query_watermark_and_invalidates_legacy_writes() {
+    use crate::services::directory_cursor::{DirectoryCommit, DirectoryIdentity};
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic directory";
+    let owner = [1; 16];
+    let identity = |dc, watermark| DirectoryIdentity {
+        digest: [dc; 32],
+        watermark,
+    };
+    let full = DirectoryCommit::plan(owner, None, Some(&identity(2, 100)), false);
+    let mut user = record("shared-guid", "Fixture", "Initial", "IT", "11");
+    // A row may be newer than the pre-query watermark; next delta must revisit it.
+    user.usn_changed = Some(150);
+    db.apply_directory_selection_deferred(source, &[user], &full)
+        .unwrap();
+    assert_eq!(db.directory_cursor(source).unwrap().unwrap().watermark, 100);
+    let prior = db.directory_cursor(source).unwrap().unwrap();
+    let delta = DirectoryCommit::plan(owner, Some(&prior), Some(&identity(2, 120)), false);
+    assert_eq!(delta.since(), Some(101));
+    db.apply_directory_selection_deferred(source, &[], &delta)
+        .unwrap();
+    assert_eq!(db.directory_cursor(source).unwrap().unwrap().watermark, 120);
+    assert!(db.get_by_id("shared-guid").is_ok());
+    assert_eq!(db.sync_meta().unwrap()[0].last_usn, None);
+
+    let prior = db.directory_cursor(source).unwrap().unwrap();
+    // Same GUID and numeric USN may represent different data on another DC.
+    let switched = DirectoryCommit::plan(owner, Some(&prior), Some(&identity(3, 120)), false);
+    assert!(switched.full());
+    let mut changed = record("shared-guid", "Fixture", "New controller", "HR", "22");
+    changed.usn_changed = Some(150);
+    db.apply_directory_selection_deferred(source, &[changed], &switched)
+        .unwrap();
+    assert_eq!(
+        db.get_by_id("shared-guid").unwrap().display_name.as_deref(),
+        Some("New controller")
+    );
+
+    let prior = db.directory_cursor(source).unwrap().unwrap();
+    let stale = DirectoryCommit::plan(owner, Some(&prior), Some(&identity(3, 130)), false);
+    assert!(!stale.full());
+    // Simulate a downgraded binary's metadata upsert even if it writes the
+    // same NULL cursor. The trigger must invalidate the new state.
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute(
+            "UPDATE sync_meta SET last_usn=NULL, last_count=last_count",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(db.directory_cursor(source).unwrap().is_none());
+    let bogus = record("unexpected-guid", "Fixture", "Stale result", "IT", "33");
+    assert!(db
+        .apply_directory_selection_deferred(source, &[bogus], &stale)
+        .is_err());
+    assert!(db.get_by_id("unexpected-guid").is_err());
+    assert!(db.get_by_id("shared-guid").is_ok());
+    let fallback = DirectoryCommit::plan(owner, None, None, false);
+    db.apply_directory_selection_deferred(source, &[], &fallback)
+        .unwrap();
+    assert!(db.directory_cursor(source).unwrap().is_none());
+    assert_eq!(db.sync_meta().unwrap()[0].last_usn, None);
+    assert_eq!(db.count().unwrap(), 0);
+}
+
+#[test]
+fn directory_cursor_and_rows_roll_back_together_on_failed_delta() {
+    use crate::services::directory_cursor::{DirectoryCommit, DirectoryIdentity};
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic directory";
+    let owner = [1; 16];
+    let full = DirectoryCommit::plan(
+        owner,
+        None,
+        Some(&DirectoryIdentity {
+            digest: [2; 32],
+            watermark: 100,
+        }),
+        false,
+    );
+    db.apply_directory_selection_deferred(
+        source,
+        &[record("old", "Fixture", "Old", "IT", "11")],
+        &full,
+    )
+    .unwrap();
+    let before = db.directory_cursor(source).unwrap().unwrap();
+    let next = DirectoryCommit::plan(
+        owner,
+        Some(&before),
+        Some(&DirectoryIdentity {
+            digest: [2; 32],
+            watermark: 200,
+        }),
+        false,
+    );
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER reject_delta_fixture BEFORE INSERT ON users WHEN NEW.object_guid='bad' BEGIN SELECT RAISE(ABORT,'fixture rejection'); END;").unwrap();
+    }
+    assert!(db
+        .apply_directory_selection_deferred(
+            source,
+            &[
+                record("new", "Fixture", "New", "IT", "22"),
+                record("bad", "Fixture", "Bad", "IT", "33")
+            ],
+            &next
+        )
+        .is_err());
+    assert!(db.directory_cursor(source).unwrap().as_ref() == Some(&before));
+    assert!(db.get_by_id("old").is_ok() && db.get_by_id("new").is_err());
+}

@@ -5,11 +5,12 @@
 //!   1000 records are not truncated;
 //! * StartTLS and LDAPS, optionally without certificate verification (internal CAs);
 //! * timeouts: `conn_timeout` for connection and `with_timeout` for operations;
-//! * decoding binary AD attributes: `objectGUID`, `uSNChanged`
+//! * binary AD objectGUID and decimal LDAP INTEGER uSNChanged decoding
 //!   (considering that ldap3 moves values that accidentally ended up as
 //!   valid UTF-8 in string attributes);
 //! * diagnostics of AD authentication failure codes (`data 52e`, etc.).
 mod connect;
+mod cursor;
 mod errors;
 mod model;
 mod paging;
@@ -67,6 +68,7 @@ use ldap3::{Scope, SearchEntry, SearchOptions, SearchResult};
 use tracing::{debug, info};
 
 use crate::error::AppError;
+use crate::services::directory_cursor::{DirectoryCommit, DirectoryCursor};
 
 use connect::connect_and_bind;
 use errors::{classify_error, classify_search_result};
@@ -98,11 +100,18 @@ fn check_limits(user_count: usize, photo_bytes: u64) -> Result<(), AppError> {
 ///
 /// `progress` is called after each page is received - used
 /// for live sync events.
-pub async fn fetch_users<F>(
+pub(crate) struct DirectoryFetch {
+    pub(crate) users: Vec<RawUser>,
+    pub(crate) selection: DirectoryCommit,
+}
+
+pub(crate) async fn fetch_users<F>(
     credentials: DirectoryCredentials<'_>,
-    filter: &UserFilter,
+    owner: [u8; 16],
+    prior: Option<&DirectoryCursor>,
+    force_full: bool,
     mut progress: F,
-) -> Result<Vec<RawUser>, AppError>
+) -> Result<DirectoryFetch, AppError>
 where
     F: FnMut(usize),
 {
@@ -123,7 +132,16 @@ where
 
     // Each raw streaming search represents one page on this bound session.
     // No adapter can hide its SearchResultDone, controls or referrals.
-    let result: Result<Vec<RawUser>, AppError> = async {
+    let result: Result<DirectoryFetch, AppError> = async {
+        // Every connection attempt discovers the actual controller and its
+        // pre-query watermark, including after failover or retry.
+        let before = if cursor::eligible_transport(&credentials, &session.url) {
+            cursor::probe(&mut session.ldap, timeout).await?
+        } else {
+            None
+        };
+        let selection = DirectoryCommit::plan(owner, prior, before.as_ref(), force_full);
+        let filter = user_filter_since(selection.since());
         let mut pages = paging::DirectoryPages::default();
         loop {
             let controls = pages.request_controls(domain_scope)?;
@@ -147,7 +165,13 @@ where
                             "Unexpected LDAP search referral or intermediate response".into(),
                         ));
                     }
-                    pages.push(map_entry(entry))?;
+                    let user = map_entry(entry)?;
+                    if selection.next.is_some() && user.usn_changed.is_none() {
+                        return Err(AppError::LdapProtocol(
+                            "LDAP directory record is missing uSNChanged".into(),
+                        ));
+                    }
+                    pages.push(user)?;
                 }
                 Ok(())
             }
@@ -159,6 +183,7 @@ where
                 let _ = stream.ldap_handle().abandon(id).await;
                 return Err(error);
             }
+            drop(stream);
             let finished = pages.complete_page(&session.url, &completion)?;
             let (count, page_count) = pages.progress();
             debug!(fetched = count, pages = page_count, "LDAP page completed");
@@ -170,7 +195,16 @@ where
                     elapsed_ms = fetch_started.elapsed().as_millis() as u64,
                     "LDAP directory selection completed"
                 );
-                return pages.into_users();
+                let users = pages.into_users()?;
+                if selection.next.is_some() {
+                    let after = cursor::probe(&mut session.ldap, timeout).await?;
+                    if !selection.verified_after(after.as_ref()) {
+                        return Err(AppError::LdapProtocol(
+                            "LDAP directory identity changed during selection".into(),
+                        ));
+                    }
+                }
+                return Ok(DirectoryFetch { users, selection });
             }
         }
     }
@@ -473,11 +507,10 @@ mod tests {
             connect_timeout_secs: 15,
             operation_timeout_secs: 30,
         };
-        let filter = user_filter_since(None);
         let result = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime")
-            .block_on(fetch_users(credentials, &filter, |_| {}));
+            .block_on(fetch_users(credentials, [0; 16], None, true, |_| {}));
         assert!(matches!(result, Err(AppError::Validation(_))));
     }
 

@@ -36,11 +36,12 @@ static CONFIG_CREDENTIAL_LOCK: LazyLock<Mutex<SyncRevisions>> =
     LazyLock::new(|| Mutex::new(SyncRevisions::default()));
 
 /// In-process token for an effective connection captured before LDAP work.
-/// No password, credential hash, or durable ownership information is stored here.
+/// The random cursor owner is process-local: it never authorizes reuse after restart.
 #[derive(Clone)]
 pub(crate) struct SyncConnection {
     pub(crate) connection: LdapOrgConfig,
     revision: u64,
+    pub(crate) cursor_owner: [u8; 16],
 }
 
 struct DirectorySyncState {
@@ -73,9 +74,9 @@ impl SyncRevisions {
                 .filter(|state| state.test_mode == config.test_mode)
                 .and_then(|state| state.connections.get(&connection.organization))
                 .filter(|saved| same_connection(&saved.connection, connection));
-            let revision = match known {
-                Some(saved) => saved.revision,
-                None => Self::next_id(&mut next)?,
+            let (revision, cursor_owner) = match known {
+                Some(saved) => (saved.revision, saved.cursor_owner),
+                None => (Self::next_id(&mut next)?, new_cursor_owner()?),
             };
             if connections
                 .insert(
@@ -83,6 +84,7 @@ impl SyncRevisions {
                     SyncConnection {
                         connection: connection.clone(),
                         revision,
+                        cursor_owner,
                     },
                 )
                 .is_some()
@@ -155,12 +157,20 @@ impl SyncRevisions {
                 .ok_or_else(|| {
                     AppError::Validation("LDAP connection identity does not match".into())
                 })?;
+            let owner = new_cursor_owner()?;
             saved.revision = Self::next_id(&mut self.next_revision)?;
+            saved.cursor_owner = owner;
         }
         mutate()
     }
 }
 
+fn new_cursor_owner() -> Result<[u8; 16], AppError> {
+    let mut owner = [0; 16];
+    getrandom(&mut owner)
+        .map_err(|_| AppError::Internal("Could not establish LDAP cursor ownership".into()))?;
+    Ok(owner)
+}
 const MAX_EXTERNAL_PATHS: usize = 100;
 const MAX_EXTERNAL_PATH_CHARS: usize = 4096;
 
@@ -882,6 +892,46 @@ mod tests {
     }
 
     #[test]
+    fn cursor_owner_is_process_local_and_rotates_with_effective_revision() {
+        let dir = Path::new("synthetic-memory-only");
+        let saved = synthetic_connection();
+        let mut config = AppConfig {
+            ldap_configs: vec![saved.clone()],
+            ..Default::default()
+        };
+        let mut first = SyncRevisions::default();
+        first.observe(dir, &config).unwrap();
+        let initial = first.directories[dir].connections[&saved.organization].cursor_owner;
+        config.theme = "light".into();
+        first.observe(dir, &config).unwrap();
+        assert_eq!(
+            first.directories[dir].connections[&saved.organization].cursor_owner,
+            initial
+        );
+        let mut restarted = SyncRevisions::default();
+        restarted.observe(dir, &config).unwrap();
+        assert_ne!(
+            restarted.directories[dir].connections[&saved.organization].cursor_owner,
+            initial
+        );
+        config.ldap_configs[0].ldap_url = "ldaps://other.invalid".into();
+        first.observe(dir, &config).unwrap();
+        config.ldap_configs[0] = saved.clone();
+        first.observe(dir, &config).unwrap();
+        let restored = first.directories[dir].connections[&saved.organization].cursor_owner;
+        assert_ne!(restored, initial);
+        assert!(first
+            .mutate_credential(dir, &config, &saved, || Err::<(), _>(AppError::Config(
+                "synthetic ambiguous failure".into()
+            )))
+            .is_err());
+        assert_ne!(
+            first.directories[dir].connections[&saved.organization].cursor_owner,
+            restored
+        );
+    }
+
+    #[test]
     fn existing_secret_cannot_be_retargeted_or_reused_by_new_org() {
         let saved = synthetic_connection();
         let bound = credential_user(&saved);
@@ -1176,6 +1226,8 @@ mod tests {
             );
             let (_, refreshed) = ConfigStore::sync_snapshot(&dir).unwrap();
             assert!(refreshed[0].revision > active[0].revision);
+            assert_ne!(refreshed[0].cursor_owner, active[0].cursor_owner);
+            assert_eq!(refreshed[1].cursor_owner, before[1].cursor_owner);
             assert_eq!(refreshed[1].revision, before[1].revision);
         }
         fs::remove_dir_all(&dir).unwrap();

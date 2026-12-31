@@ -186,33 +186,38 @@ impl SyncManager {
         }
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            manager.run_claimed(app, force).await;
+            manager.run_claimed(app, force, false).await;
         });
         true
     }
 
-    /// Full sync run (single-flight).
-    pub async fn run(&self, app: &AppHandle, force: bool) {
+    /// Scheduled sync run (single-flight), respecting each source's freshness.
+    async fn run_scheduled(&self, app: &AppHandle) {
         if !self.try_begin() {
             info!("синхронизация уже выполняется — новый запуск пропущен");
             return;
         }
-        self.run_claimed(app.clone(), force).await;
+        self.run_claimed(app.clone(), false, true).await;
     }
 
     /// Runs a claimed sync and guarantees cleanup: the `running` flag is
     /// cleared and `RunFinished` is emitted even if the run panics.
-    async fn run_claimed(&self, app: AppHandle, force: bool) {
+    async fn run_claimed(&self, app: AppHandle, force: bool, scheduled: bool) {
         let finish_app = app.clone();
         let _guard = RunGuard::new(self.inner.clone(), move || {
             emit(&finish_app, SyncEvent::RunFinished)
         });
-        if let Err(e) = self.run_inner(&app, force).await {
+        if let Err(e) = self.run_inner(&app, force, scheduled).await {
             warn!(error = %e, "сбой прогона синхронизации");
         }
     }
 
-    async fn run_inner(&self, app: &AppHandle, force: bool) -> Result<(), AppError> {
+    async fn run_inner(
+        &self,
+        app: &AppHandle,
+        force: bool,
+        scheduled: bool,
+    ) -> Result<(), AppError> {
         let state = app.state::<AppState>().inner().clone();
         let config_dir = state.config_dir.clone();
         let (config, connections) =
@@ -253,7 +258,29 @@ impl SyncManager {
 
         // Organizations are synchronized sequentially: we do not create
         // parallel load on the domain controllers.
+        let metas = if !scheduled {
+            Vec::new()
+        } else {
+            let db = state.db.clone();
+            tokio::task::spawn_blocking(move || db.sync_meta())
+                .await
+                .map_err(|_| {
+                    AppError::Internal("Could not read directory sync schedule".into())
+                })??
+        };
         for org in orgs {
+            let last_sync = metas
+                .iter()
+                .find(|meta| meta.organization == org.connection.organization)
+                .and_then(|meta| meta.last_sync_at);
+            if !should_sync_organization(
+                scheduled,
+                last_sync,
+                config.sync_interval_hours,
+                crate::services::db::unix_now(),
+            ) {
+                continue;
+            }
             self.sync_org(
                 app,
                 &state,
@@ -306,39 +333,39 @@ impl SyncManager {
         self.set_org_running(&name, true);
         let started = Instant::now();
 
-        // A delta instead of a full sample: uSNChanged is a monotonic AD marker.
-        // The delta does not see tombstones, so once a day or on a manual
-        // startup we perform a full selection and remove disappeared records.
+        // Legacy last_usn is never consumed. Resolve the persisted v2 state
+        // before binding, then select mode against the actual controller
+        // inside each LDAP attempt (including retries).
         let db_meta = db.clone();
         let meta_name = name.clone();
-        let meta_result = tokio::task::spawn_blocking(move || db_meta.sync_meta()).await;
-        let meta = match meta_result {
-            Ok(result) => result
-                .unwrap_or_default()
+        let meta_result = tokio::task::spawn_blocking(move || {
+            let meta = db_meta
+                .sync_meta()?
                 .into_iter()
-                .find(|meta| meta.organization == meta_name),
-            Err(e) => {
-                let error = AppError::Internal(format!("sync_meta: {e}"));
+                .find(|meta| meta.organization == meta_name);
+            let prior = db_meta.directory_cursor(&meta_name)?;
+            Ok::<_, AppError>((meta, prior))
+        })
+        .await;
+        let (meta, prior) = match meta_result {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                report_failure(app, state, snapshot, &error).await;
+                self.set_org_running(&name, false);
+                return;
+            }
+            Err(_) => {
+                let error = AppError::Internal("Could not read LDAP cursor metadata".into());
                 report_failure(app, state, snapshot, &error).await;
                 self.set_org_running(&name, false);
                 return;
             }
         };
-        let needs_full = force
-            || meta.as_ref().and_then(|meta| meta.last_usn).is_none()
-            || meta
-                .as_ref()
-                .and_then(|meta| meta.last_full_sync_at)
-                .is_none_or(|last| {
-                    crate::services::db::unix_now().saturating_sub(last) >= FULL_SYNC_INTERVAL
-                });
-        let since = if needs_full {
-            None
-        } else {
-            meta.and_then(|meta| meta.last_usn)
-                .map(|usn| usn.saturating_add(1))
-        };
-        let filter = ldap::user_filter_since(since);
+        let needs_full = full_selection_due(
+            force,
+            meta.and_then(|meta| meta.last_full_sync_at),
+            crate::services::db::unix_now(),
+        );
 
         // Own the password only while LDAP fetch/retry is active.
         let fetched = {
@@ -382,15 +409,21 @@ impl SyncManager {
             loop {
                 let progress_app = app.clone();
                 let progress_org = name.clone();
-                let result = ldap::fetch_users(credentials.clone(), &filter, move |count| {
-                    emit(
-                        &progress_app,
-                        SyncEvent::Progress {
-                            organization: progress_org.clone(),
-                            fetched: count,
-                        },
-                    );
-                })
+                let result = ldap::fetch_users(
+                    credentials.clone(),
+                    snapshot.cursor_owner,
+                    prior.as_ref(),
+                    needs_full,
+                    move |count| {
+                        emit(
+                            &progress_app,
+                            SyncEvent::Progress {
+                                organization: progress_org.clone(),
+                                fetched: count,
+                            },
+                        );
+                    },
+                )
                 .await;
 
                 match result {
@@ -412,8 +445,9 @@ impl SyncManager {
         };
 
         match fetched {
-            Ok(raw_users) => {
-                let user_records = records::build_records(raw_users);
+            Ok(fetched) => {
+                let user_records = records::build_records(fetched.users);
+                let selection = fetched.selection;
                 let db_write = db.clone();
                 let write_name = name.clone();
                 let config_dir = state.config_dir.clone();
@@ -424,11 +458,7 @@ impl SyncManager {
                         &config_dir,
                         &saved_connection,
                         || {
-                            let count = if needs_full {
-                                db_write.replace_org_users_deferred(&write_name, &user_records)
-                            } else {
-                                db_write.merge_org_users_deferred(&write_name, &user_records)
-                            }?;
+                            let count = db_write.apply_directory_selection_deferred(&write_name, &user_records, &selection)?;
                             info!(organization = %write_name, count, "синхронизация организации завершена");
                             emit(
                                 &finish_app,
@@ -532,7 +562,7 @@ impl SyncManager {
                     Ok(Ok((config, needs))) => {
                         if needs {
                             info!("кэш устарел или пуст — запускаю фоновую синхронизацию");
-                            self.run(&app, false).await;
+                            self.run_scheduled(&app).await;
                         } else if !external_initialized || self.external_refresh_due(&config) {
                             // External files are still re-read as one atomic
                             // batch; the per-file interval decides when the
@@ -551,6 +581,19 @@ impl SyncManager {
             }
         });
     }
+}
+
+fn should_sync_organization(
+    scheduled: bool,
+    last_sync: Option<i64>,
+    interval_hours: u32,
+    now: i64,
+) -> bool {
+    !scheduled || policy::organization_due(last_sync, interval_hours, now)
+}
+
+fn full_selection_due(force: bool, last_full: Option<i64>, now: i64) -> bool {
+    force || last_full.is_none_or(|last| now.saturating_sub(last) >= FULL_SYNC_INTERVAL)
 }
 
 /// Network/timeout failures are worth retrying; auth, TLS and validation are not.
@@ -638,6 +681,33 @@ async fn report_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_scheduler_skips_fresh_sources_explicit_request_does_not() {
+        let now = 123456;
+        assert!(!should_sync_organization(true, Some(now), 1, now));
+        assert!(should_sync_organization(true, None, 1, now));
+        assert!(should_sync_organization(true, Some(now - 3600), 1, now));
+        assert!(should_sync_organization(false, Some(now), 1, now));
+        assert!(should_sync_organization(false, None, 1, now));
+    }
+
+    #[test]
+    fn mandatory_full_refresh_uses_24_hour_boundary() {
+        let now = 123456;
+        assert!(full_selection_due(false, None, now));
+        assert!(!full_selection_due(
+            false,
+            Some(now - FULL_SYNC_INTERVAL + 1),
+            now
+        ));
+        assert!(full_selection_due(
+            false,
+            Some(now - FULL_SYNC_INTERVAL),
+            now
+        ));
+        assert!(full_selection_due(true, Some(now), now));
+    }
 
     #[test]
     fn retries_only_transient_ldap_errors() {

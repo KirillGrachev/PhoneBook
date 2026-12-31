@@ -1,6 +1,7 @@
 pub mod base64;
 pub mod config;
 pub mod db;
+pub(crate) mod directory_cursor;
 pub mod encrypted_log;
 pub mod external;
 pub mod ldap;
