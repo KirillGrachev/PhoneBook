@@ -26,15 +26,22 @@ fn invalid_identity() -> AppError {
     AppError::LdapProtocol("Invalid LDAP directory identity response".into())
 }
 
-pub(super) fn eligible_transport(
+pub(super) fn verified_display_transport(
     credentials: &DirectoryCredentials<'_>,
     selected_url: &str,
 ) -> bool {
     !credentials.allow_invalid_tls
-        && !is_explicit_global_catalog(selected_url)
         && url::Url::parse(selected_url).ok().is_some_and(|url| {
             url.scheme() == "ldaps" || (url.scheme() == "ldap" && credentials.use_start_tls)
         })
+}
+
+pub(super) fn eligible_transport(
+    credentials: &DirectoryCredentials<'_>,
+    selected_url: &str,
+) -> bool {
+    verified_display_transport(credentials, selected_url)
+        && !is_explicit_global_catalog(selected_url)
 }
 
 fn scalar<'a>(entry: &'a SearchEntry, name: &str) -> Result<Option<&'a [u8]>, AppError> {
@@ -53,7 +60,6 @@ struct RootIdentity {
     dns: String,
     service_dn: String,
     watermark: i64,
-    whoami: bool,
 }
 
 fn parse_root(entry: &SearchEntry) -> Result<Option<RootIdentity>, AppError> {
@@ -89,16 +95,27 @@ fn parse_root(entry: &SearchEntry) -> Result<Option<RootIdentity>, AppError> {
     else {
         return Ok(None);
     };
-    let whoami = entry.attrs.iter().any(|(name, values)| {
-        name.eq_ignore_ascii_case("supportedExtension")
-            && values.iter().any(|value| value == WHOAMI_OID)
-    });
+
     Ok(Some(RootIdentity {
         dns,
         service_dn,
         watermark,
-        whoami,
     }))
+}
+
+fn advertises_whoami(entry: &SearchEntry) -> bool {
+    entry.attrs.iter().any(|(name, values)| {
+        name.eq_ignore_ascii_case("supportedExtension")
+            && values.iter().any(|value| value == WHOAMI_OID)
+    })
+}
+
+fn display_digest(authzid: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"phonebook/directory-display-principal/v1\0");
+    hash.update((authzid.len() as u64).to_le_bytes());
+    hash.update(authzid.as_bytes());
+    hash.finalize().into()
 }
 
 fn parse_invocation(entry: &SearchEntry) -> Result<Option<[u8; 16]>, AppError> {
@@ -185,30 +202,38 @@ async fn read_base(
     result
 }
 
+/// Display identity is independent of cursor capability. GC and a server
+/// without readable NTDS metadata can still establish a same-session
+/// authenticated display principal on verified TLS.
+#[derive(Default)]
+pub(super) struct IdentityProbe {
+    pub(super) principal: Option<[u8; 32]>,
+    pub(super) cursor: Option<DirectoryIdentity>,
+}
+
 pub(super) async fn probe(
     ldap: &mut Ldap,
     timeout: Duration,
-) -> Result<Option<DirectoryIdentity>, AppError> {
+    reusable_cursor: bool,
+) -> Result<IdentityProbe, AppError> {
     let Some(entry) = read_base(ldap, timeout, "", ROOT_ATTRIBUTES).await? else {
-        return Ok(None);
+        return Ok(IdentityProbe::default());
     };
-    let Some(root) = parse_root(&entry)? else {
-        return Ok(None);
+    // Validate AD cursor metadata only for eligible non-GC endpoints. A
+    // complete generic/GC result can establish display auth without an USN.
+    let root = if reusable_cursor {
+        parse_root(&entry)?
+    } else {
+        None
     };
-    if !root.whoami {
-        return Ok(None);
+    if !advertises_whoami(&entry) {
+        return Ok(IdentityProbe::default());
     }
-    let Some(ntds) = read_base(ldap, timeout, &root.service_dn, &["invocationId"]).await? else {
-        return Ok(None);
-    };
-    let Some(invocation) = parse_invocation(&ntds)? else {
-        return Ok(None);
-    };
     let Ok(result) = ldap.with_timeout(timeout).extended(WhoAmI).await else {
-        return Ok(None);
+        return Ok(IdentityProbe::default());
     };
     if result.1.rc != 0 || !result.1.refs.is_empty() {
-        return Ok(None);
+        return Ok(IdentityProbe::default());
     }
     if result
         .0
@@ -219,9 +244,19 @@ pub(super) async fn probe(
         return Err(invalid_identity());
     }
     let Some(authzid) = parse_authzid(result.0.val.as_deref())? else {
-        return Ok(None);
+        return Ok(IdentityProbe::default());
     };
-    Ok(Some(digest_identity(&root, &invocation, authzid)))
+    let principal = Some(display_digest(authzid));
+    let cursor = if let Some(root) = root {
+        if let Some(ntds) = read_base(ldap, timeout, &root.service_dn, &["invocationId"]).await? {
+            parse_invocation(&ntds)?.map(|invocation| digest_identity(&root, &invocation, authzid))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(IdentityProbe { principal, cursor })
 }
 #[cfg(test)]
 mod tests {
@@ -251,7 +286,7 @@ mod tests {
         let parsed = parse_root(&entry).unwrap().unwrap();
         assert_eq!(parsed.dns, "dc.example.invalid");
         assert_eq!(parsed.watermark, 12_345_678);
-        assert!(parsed.whoami);
+        assert!(advertises_whoami(&entry));
         entry.attrs.remove("dnsHostName");
         assert!(parse_root(&entry).unwrap().is_none());
         entry
@@ -325,6 +360,10 @@ mod tests {
             "ldap://dc.example.invalid"
         ));
         assert!(!eligible_transport(
+            &credentials,
+            "ldaps://dc.example.invalid:3269"
+        ));
+        assert!(verified_display_transport(
             &credentials,
             "ldaps://dc.example.invalid:3269"
         ));

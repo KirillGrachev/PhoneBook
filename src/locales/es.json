@@ -100,7 +100,14 @@
     "open": "Abrir contactos",
     "quit": "Salir"
   },
+  "annotations": {
+    "legacyNotice": "Los favoritos anteriores y los campos introducidos localmente se conservan cifrados. Vuelva a añadirlos al directorio actual.",
+    "unavailable": "Los datos locales de contacto no están disponibles. Los campos del directorio siguen disponibles.",
+    "saveFailed": "No se pudo confirmar que el cambio local se haya guardado.",
+    "retry": "Reintentar"
+  },
   "sync": {
+    "verificationRequired": "Es necesario volver a verificar el acceso al directorio.",
     "running": "Sincronizando con AD…",
     "progress": "Registros recuperados: {{count}}",
     "firstRun": "Primera sincronización de Active Directory",

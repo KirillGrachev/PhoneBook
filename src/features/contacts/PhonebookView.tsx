@@ -12,8 +12,10 @@ import { MainHeader } from '@/components/MainHeader';
 import { Sidebar } from '@/components/Sidebar';
 import { ContactDetails } from '@/features/contacts/components/ContactDetails';
 import { getContactsService } from '@/services/ContactsService';
+import { currentDirectorySnapshot, guardDirectoryResult, useDirectoryVisibility } from '@/api/directoryVisibility';
 import { toast } from 'sonner';
 import { useContactsList } from '@/features/contacts/hooks/useContactsList';
+import { useAnnotationActions, useVisibleFavorites } from '@/features/contacts/hooks/useAnnotations';
 import { useOrganizations } from '@/hooks/useDirectory';
 import { isMockMode } from '@/services/ContactsService';
 import { useAppStore } from '@/store/useAppStore';
@@ -31,8 +33,10 @@ export function PhonebookView() {
   const { t } = useTranslation();
   const navigate = useNavigate();
 
-  const savedContactIds = useAppStore((state) => state.savedContactIds);
-  const toggleSavedContact = useAppStore((state) => state.toggleSavedContact);
+  const favorites = useVisibleFavorites();
+  const savedContactIds = favorites.ids;
+  const toggleDemoFavorite = useAppStore((state) => state.toggleSavedContact);
+  const changeAnnotation = useAnnotationActions();
   const globalMode = useAppStore((state) => state.globalMode);
   const activeTab = useAppStore((state) => state.activeTab);
   const setActiveTab = useAppStore((state) => state.setActiveTab);
@@ -46,6 +50,7 @@ export function PhonebookView() {
   const setSelectedGroupId = useAppStore((state) => state.setSelectedGroupId);
   const orgGroups = useAppStore((state) => state.orgGroups);
   const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
   const setTestMode = useAppStore((state) => state.setTestMode);
   const ldapConfigs = useAppStore((state) => state.ldapConfigs);
   const enterpriseGroupId = useAppStore((state) => state.enterpriseGroupId);
@@ -191,6 +196,22 @@ export function PhonebookView() {
     setColleaguesView({ mode: 'office', value: office, organization: organization ?? null });
   }, []);
   const handleBackToSidebar = useCallback(() => setSelectedId(null), [setSelectedId]);
+  const handleUnsave = async (id: string) => {
+    if (testMode) {
+      toggleDemoFavorite(id);
+      return;
+    }
+    if (!currentDirectorySnapshot(visibility)) return;
+    try {
+      await changeAnnotation(id, { kind: 'favorite', value: false }, visibility);
+      if (currentDirectorySnapshot(visibility)) {
+        const state = useAppStore.getState();
+        if (state.activeTab === 'local' && state.selectedId === id) setSelectedId(null);
+      }
+    } catch {
+      if (currentDirectorySnapshot(visibility)) toast.error(t('annotations.saveFailed'));
+    }
+  };
 
   /**
    * Clicking a manager opens their card. By GUID — instantly;
@@ -199,16 +220,19 @@ export function PhonebookView() {
    */
   const handleManagerClick = useCallback(
     async (manager: string, managerId?: string) => {
+      if (!testMode && !currentDirectorySnapshot(visibility)) return;
       if (managerId) {
         setSelectedId(managerId);
         return;
       }
       try {
-        const page = await getContactsService().search({
-          activeTab: 'global',
-          search: manager,
-          limit: 1,
-        });
+        const load = () =>
+          getContactsService().search({
+            activeTab: 'global',
+            search: manager,
+            limit: 1,
+          });
+        const page = await (testMode ? load() : guardDirectoryResult(load, visibility));
         const match = page.contacts[0];
         if (match) {
           setSelectedId(match.id);
@@ -219,7 +243,7 @@ export function PhonebookView() {
         toast.error(t('errorLoadContacts'), { id: 'manager-lookup-error' });
       }
     },
-    [setSelectedId, t],
+    [setSelectedId, t, testMode, visibility],
   );
 
   const browserLocked = !isTauriEnv() && !testMode;
@@ -274,22 +298,37 @@ export function PhonebookView() {
         selectedGroupName={selectedGroup?.name ?? null}
       />
 
+      {activeTab === 'local' && favorites.legacyRetained && (
+        <p role="status" className="px-4 py-2 text-sm text-muted-foreground bg-surface">
+          {t('annotations.legacyNotice')}
+        </p>
+      )}
+      {activeTab === 'local' && favorites.unavailable && (
+        <div role="status" className="px-4 py-2 text-sm text-amber-500 bg-surface">
+          {t('annotations.unavailable')}{' '}
+          <button type="button" className="underline" onClick={() => void favorites.refetch()}>
+            {t('annotations.retry')}
+          </button>
+        </div>
+      )}
       <div className="flex-1 flex overflow-hidden w-full relative z-0">
         <ErrorBoundary>
           <div className="flex w-full md:w-[340px] xl:w-[400px] h-full shrink-0 border-r border-border bg-background/50">
             <Sidebar
               contacts={filtered}
               selectedId={selectedId}
-              onSelect={setSelectedId}
+              onSelect={(id) => {
+                if (testMode || currentDirectorySnapshot(visibility)) setSelectedId(id);
+              }}
               selectedOrg={selectedOrg}
               activeTab={activeTab}
-              isLoading={isLoading}
+              isLoading={isLoading || (activeTab === 'local' && favorites.pending && !favorites.unavailable)}
               isError={isError}
               onRetry={refetch}
               limitReached={limitReached}
               total={total}
               showUnsave={activeTab === 'local'}
-              onUnsave={toggleSavedContact}
+              onUnsave={(id) => void handleUnsave(id)}
               onLoadMore={fetchNextPage}
               hasMore={hasNextPage}
               isFetchingMore={isFetchingNextPage}
@@ -358,7 +397,9 @@ export function PhonebookView() {
           mode={colleaguesView?.mode ?? 'department'}
           value={colleaguesView?.value ?? null}
           organization={colleaguesView?.organization ?? null}
-          onSelectContact={(id: Contact['id']) => setSelectedId(id)}
+          onSelectContact={(id: Contact['id']) => {
+            if (testMode || currentDirectorySnapshot(visibility)) setSelectedId(id);
+          }}
         />
       </div>
     </>

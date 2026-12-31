@@ -6,8 +6,12 @@
  * `#[tauri::command]` functions in `src-tauri/src/commands/*`.
  */
 import { invokeCommand } from './backend';
+import { directoryMutation } from './directoryVisibility';
 import type {
   AppConfigDto,
+  AnnotationChangeDto,
+  ContactAnnotationDto,
+  VisibleFavoritesDto,
   SearchPageDto,
   ConnectionTestDto,
   DuplicatesPreviewDto,
@@ -55,7 +59,18 @@ export const contactsApi = {
     invokeCommand<DuplicatesPreviewDto>('preview_duplicate_contacts'),
 
   /** Duplicate cleanup: returns the number of removed records. */
-  deduplicate: (): Promise<number> => invokeCommand<number>('deduplicate_contacts'),
+  deduplicate: (visibilityEpoch: string): Promise<number> =>
+    invokeCommand<number>('deduplicate_contacts', { visibilityEpoch }),
+};
+
+/** Owner-bound native annotations; only the public visibility epoch crosses IPC. */
+export const annotationApi = {
+  contact: (id: string, visibilityEpoch: string): Promise<ContactAnnotationDto> =>
+    invokeCommand<ContactAnnotationDto>('get_contact_annotation', { id, visibilityEpoch }),
+  set: (id: string, visibilityEpoch: string, change: AnnotationChangeDto): Promise<ContactAnnotationDto> =>
+    invokeCommand<ContactAnnotationDto>('set_contact_annotation', { id, visibilityEpoch, change }),
+  favorites: (visibilityEpoch: string): Promise<VisibleFavoritesDto> =>
+    invokeCommand<VisibleFavoritesDto>('get_visible_favorites', { visibilityEpoch }),
 };
 
 /** Configuration: read/save, secret, connection test. */
@@ -69,7 +84,7 @@ export const configApi = {
    * The password never passes through the store/configuration.
    */
   setPassword: (organization: string, password: string | null, org?: LdapOrgInput): Promise<void> =>
-    invokeCommand<void>('set_ldap_password', { organization, password, org }),
+    directoryMutation(() => invokeCommand<void>('set_ldap_password', { organization, password, org })),
 
   /** Exporting organization groups to an exchange file; returns the written file path. */
   exportOrgGroupsFile: (): Promise<string> => invokeCommand<string>('export_org_groups_file'),
@@ -120,6 +135,8 @@ export const systemApi = {
     invokeCommand<void>('update_tray_menu', { openText, quitText }),
 
   openExternal: (url: string): Promise<void> => invokeCommand<void>('open_external', { url }),
+  openContactExternal: (url: string, visibilityEpoch: string): Promise<void> =>
+    invokeCommand<void>('open_contact_external', { url, visibilityEpoch }),
 
   openDevtools: (): Promise<void> => invokeCommand<void>('open_devtools'),
 };

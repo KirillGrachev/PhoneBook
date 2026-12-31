@@ -100,7 +100,14 @@
     "open": "Kontaktlarni ochish",
     "quit": "Chiqish"
   },
+  "annotations": {
+    "legacyNotice": "Avvalgi saralangan kontaktlar va mahalliy kiritilgan maydonlar shifrlangan holda saqlanadi. Ularni joriy ma’lumotnomaga qayta qo‘shing.",
+    "unavailable": "Mahalliy kontakt ma’lumotlari mavjud emas. Ma’lumotnoma maydonlari mavjudligicha qoladi.",
+    "saveFailed": "Mahalliy o‘zgarish saqlangani tasdiqlanmadi.",
+    "retry": "Qayta urinish"
+  },
   "sync": {
+    "verificationRequired": "Ma’lumotnomaga kirish qayta tasdiqlanishi kerak.",
     "running": "AD bilan sinxronlanmoqda…",
     "progress": "Olingan yozuvlar: {{count}}",
     "firstRun": "Active Directory bilan birinchi sinxronlash",

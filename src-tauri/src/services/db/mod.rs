@@ -34,8 +34,8 @@
 //!
 //! Integrity is enforced by schema constraints, not query code:
 //! `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, and `FOREIGN KEY` (`PRAGMA foreign_keys=ON`).
-//! The schema version is stored in `PRAGMA user_version`; a mismatch with the current version
-//! recreates the cache ([`schema::ensure_schema`]); sync will restore the contents.
+//! Healthy current schemas receive additive extensions. Only demonstrably empty legacy or
+//! malformed bases may be rebuilt ([`schema::ensure_schema`]); nonempty or unknown data are preserved.
 //!
 //!
 //! # Encryption
@@ -51,7 +51,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -62,9 +62,11 @@ use crate::error::AppError;
 
 mod dedup;
 pub(crate) mod encryption;
+mod external_annotations;
 mod full_match;
 mod lookups;
 mod model;
+mod ownership;
 mod read;
 mod schema;
 mod write;
@@ -74,6 +76,7 @@ mod tests;
 
 pub use dedup::DuplicatesPreview;
 pub use model::{AdDuplicateRecord, Employee, SearchPage, SearchParams, UserRecord};
+pub(crate) use ownership::DisplayOwner;
 
 /// Small cache of ready pages: repeated/backward input must not every
 /// time serialize on the shared `Mutex<Connection>`.
@@ -112,6 +115,22 @@ impl SearchCache {
     }
 }
 
+/// Public ownership epoch is an opaque decimal string, never a private token.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryVisibility {
+    pub epoch: String,
+    pub available: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExternalSnapshot {
+    visibility: u64,
+    generation: u64,
+}
+
+type VisibilityListener = Arc<dyn Fn(DirectoryVisibility) + Send + Sync>;
+
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     /// A shared guard orders snapshots and encrypted file replacements across clones.
@@ -122,6 +141,9 @@ pub struct Db {
     /// AES-256 container key (zeroized on last drop; zero in tests, unused).
     key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     search_generation: Arc<AtomicU64>,
+    visibility_epoch: Arc<AtomicU64>,
+    visibility_blocked: Arc<AtomicBool>,
+    visibility_listener: Arc<Mutex<Option<VisibilityListener>>>,
     search_cache: Arc<Mutex<SearchCache>>,
     /// Read-only connections to the same shared-cache in-memory DB. Empty in
     /// tests; production uses 4 so cold searches do not wait on
@@ -137,6 +159,9 @@ impl Clone for Db {
             path: self.path.clone(),
             key: Arc::clone(&self.key),
             search_generation: Arc::clone(&self.search_generation),
+            visibility_epoch: Arc::clone(&self.visibility_epoch),
+            visibility_blocked: Arc::clone(&self.visibility_blocked),
+            visibility_listener: Arc::clone(&self.visibility_listener),
             search_cache: Arc::clone(&self.search_cache),
             readers: Arc::clone(&self.readers),
         }
@@ -193,6 +218,9 @@ impl Db {
             encryption::restore(&mut conn, bytes)?;
         }
         schema::ensure_schema(&conn)?;
+        // Serialized runtime authorization is untrusted at startup. Reset it
+        // before opening the shared read pool or returning any Db handle.
+        ownership::reset_runtime_visibility(&conn)?;
 
         let mut readers = Vec::new();
         for _ in 0..4 {
@@ -214,6 +242,9 @@ impl Db {
             path: Some(db_path.to_path_buf()),
             key: Arc::new(key),
             search_generation: Arc::new(AtomicU64::new(0)),
+            visibility_epoch: Arc::new(AtomicU64::new(0)),
+            visibility_blocked: Arc::new(AtomicBool::new(false)),
+            visibility_listener: Arc::new(Mutex::new(None)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(readers)),
         };
@@ -235,6 +266,9 @@ impl Db {
             path: None,
             key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
+            visibility_epoch: Arc::new(AtomicU64::new(0)),
+            visibility_blocked: Arc::new(AtomicBool::new(false)),
+            visibility_listener: Arc::new(Mutex::new(None)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(Vec::new())),
         })
@@ -267,6 +301,9 @@ impl Db {
             path: None,
             key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
             search_generation: Arc::new(AtomicU64::new(0)),
+            visibility_epoch: Arc::new(AtomicU64::new(0)),
+            visibility_blocked: Arc::new(AtomicBool::new(false)),
+            visibility_listener: Arc::new(Mutex::new(None)),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
             readers: Arc::new(Mutex::new(readers)),
         })
@@ -329,6 +366,75 @@ impl Db {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(conn);
+    }
+
+    /// A native read captures this before querying and rejects results if
+    /// ownership was revoked before the result could be returned.
+    pub(crate) fn visibility_epoch(&self) -> Result<u64, AppError> {
+        if self.visibility_blocked.load(Ordering::SeqCst) {
+            return Err(AppError::Validation(
+                "Directory ownership unavailable".into(),
+            ));
+        }
+        Ok(self.visibility_epoch.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn check_visibility_epoch(&self, before: u64) -> Result<(), AppError> {
+        if self.visibility_epoch()? != before {
+            return Err(AppError::Validation("Directory ownership changed".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn external_snapshot(&self) -> Result<ExternalSnapshot, AppError> {
+        Ok(ExternalSnapshot {
+            visibility: self.visibility_epoch()?,
+            generation: self.search_generation.load(Ordering::SeqCst),
+        })
+    }
+
+    pub(crate) fn check_external_snapshot(
+        &self,
+        snapshot: ExternalSnapshot,
+    ) -> Result<(), AppError> {
+        self.check_visibility_epoch(snapshot.visibility)?;
+        if self.search_generation.load(Ordering::SeqCst) != snapshot.generation {
+            return Err(AppError::Validation(
+                "Directory changed during external refresh".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn directory_visibility(&self) -> DirectoryVisibility {
+        DirectoryVisibility {
+            epoch: self.visibility_epoch.load(Ordering::SeqCst).to_string(),
+            available: !self.visibility_blocked.load(Ordering::SeqCst),
+        }
+    }
+
+    pub(crate) fn set_visibility_listener(
+        &self,
+        listener: impl Fn(DirectoryVisibility) + Send + Sync + 'static,
+    ) {
+        let mut slot = self
+            .visibility_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(Arc::new(listener));
+    }
+
+    fn visibility_changed(&self) {
+        self.visibility_epoch.fetch_add(1, Ordering::SeqCst);
+        self.invalidate_search_cache();
+        let listener = self
+            .visibility_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(listener) = listener {
+            listener(self.directory_visibility());
+        }
     }
 
     fn invalidate_search_cache(&self) {

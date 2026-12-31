@@ -138,13 +138,38 @@ running as the same logged-in Windows user, because that user is allowed to read
 their own credentials. The app does not claim protection against a compromised
 user session.
 
-The cache is a rebuildable mirror of Active Directory: losing it costs one
-synchronization, not data. Favorites, organization groups and settings live in
-`config.json` in the app configuration directory.
+The directory cache is a rebuildable mirror. Settings and organization groups
+live in encrypted `config.json`. New favorites and manually entered contact
+fields are stored independently in `contact-annotations.bin`, an authenticated
+encrypted file with a separate derived key. The current visible directory
+owner and contact identity select annotations; an old GUID alone does not.
+Offline access to existing annotations requires that the exact owner proof
+can still be verified. Losing the cache or its owner evidence does not
+delete the annotation file, but may require adding contacts or fields again.
+
+An upgrade retains previous GUID-only favorites and local fields encrypted
+in config.json. The application does not expose or automatically associate
+them with a newly authenticated directory, and settings exports omit those
+records. The migration notice explains how to add them again. An older
+binary does not implement these ownership checks; downgrading does not
+preserve this security guarantee.
+
+External phonebooks use verified opened-file origin and exact row-instance
+provenance. Where the origin cannot be verified, annotations are scoped to
+the current complete import and cannot be restored after restart. A changed
+or missing row, a changed source, or an observed configuration change
+retires its old annotation association. This is not a cryptographic proof
+of a person's identity in an external XML file.
+
+The annotation file is bounded to 1 MiB and 10,000 entries, with up to 4 KiB
+per local field. A full, unreadable or unauthenticatable store does not
+silently evict or reset existing records. The native contact action checks
+the current visibility epoch before dispatch. Already displayed, copied
+or dispatched data cannot be retrieved or revoked.
 
 The browser-only preview (`npm run dev` outside Tauri) has no directory access;
-it uses mock data and `localStorage`. The desktop build does not use
-`localStorage` for configuration.
+it uses mock data and `localStorage`. Desktop demo annotations remain in
+memory and do not enter the native configuration or annotation file.
 
 ## Disclosure
 

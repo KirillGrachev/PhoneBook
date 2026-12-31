@@ -1,9 +1,12 @@
 //! System commands: tray, opening external links, devtools, dev log.
 
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 use tracing::{debug, error, info, warn};
 
+use super::run_blocking;
 use crate::error::AppError;
+use crate::services::{config::ConfigStore, db::Db};
+use crate::state::AppState;
 
 /// URL schemes allowed to be opened in an external program.
 /// Everything else (file:, javascript:, arbitrary exe schemes) is rejected.
@@ -48,7 +51,40 @@ pub fn update_tray_menu(
 #[tauri::command]
 pub fn open_external(url: String) -> Result<(), AppError> {
     validate_external_url(&url)?;
+    launch_validated_external(&url)
+}
 
+fn open_contact_external_at_epoch(
+    dir: &std::path::Path,
+    db: &Db,
+    epoch: u64,
+    url: &str,
+    dispatch: impl FnOnce(&str) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    // Keep PII-bearing contact URLs and malformed scheme text out of errors.
+    validate_external_url(url)
+        .map_err(|_| AppError::Validation("Invalid contact external link".into()))?;
+    ConfigStore::with_current_directory_view(dir, db, epoch, || dispatch(url))
+}
+
+/// A contact link may only launch for the current directory epoch.
+/// No lock is held for an external application's lifetime or network I/O.
+#[tauri::command]
+pub async fn open_contact_external(
+    url: String,
+    visibility_epoch: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let epoch = super::contacts::parse_visibility_epoch(&visibility_epoch)?;
+    let dir = state.config_dir.clone();
+    let db = state.db.clone();
+    run_blocking(move || {
+        open_contact_external_at_epoch(&dir, &db, epoch, &url, launch_validated_external)
+    })
+    .await
+}
+
+fn launch_validated_external(url: &str) -> Result<(), AppError> {
     #[cfg(target_os = "windows")]
     let (program, prefix): (&str, Option<&str>) = ("rundll32", Some("url.dll,FileProtocolHandler"));
     #[cfg(target_os = "macos")]
@@ -56,7 +92,7 @@ pub fn open_external(url: String) -> Result<(), AppError> {
     #[cfg(all(unix, not(target_os = "macos")))]
     let (program, prefix): (&str, Option<&str>) = ("xdg-open", None);
 
-    spawn_external(program, prefix, &url)
+    spawn_external(program, prefix, url)
 }
 
 fn spawn_external(program: &str, prefix: Option<&str>, url: &str) -> Result<(), AppError> {
@@ -160,6 +196,48 @@ pub fn frontend_log(level: String, scope: String, message: String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn contact_external_dispatch_checks_url_and_confirmed_epoch_without_launching() {
+        use super::{open_contact_external_at_epoch, Db};
+        use std::cell::Cell;
+        let db = Db::open_in_memory().unwrap();
+        let mut random = [0; 16];
+        getrandom::getrandom(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "phonebook-contact-action-{:032x}",
+            u128::from_le_bytes(random)
+        ));
+        assert!(!dir.exists());
+        let before = db.visibility_epoch().unwrap();
+        db.hide_directory_sources(&["synthetic"]).unwrap();
+        let current = db.visibility_epoch().unwrap();
+        let calls = Cell::new(0);
+        let fake = |_url: &str| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(open_contact_external_at_epoch(
+            &dir,
+            &db,
+            before,
+            "mailto:synthetic@example.invalid",
+            fake
+        )
+        .is_err());
+        assert!(open_contact_external_at_epoch(&dir, &db, current, "file:///test", fake).is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(open_contact_external_at_epoch(
+            &dir,
+            &db,
+            current,
+            "mailto:synthetic@example.invalid",
+            fake
+        )
+        .is_ok());
+        assert_eq!(calls.get(), 1);
+        assert!(!dir.exists());
+    }
+
     use super::*;
 
     #[test]

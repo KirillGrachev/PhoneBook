@@ -38,12 +38,13 @@ A browser demo mode with mock data is available for UI work.
 - employee profile with manager and colleagues by department, job title or
   office, plus optional AD contact photos (`thumbnailPhoto`) and a **Show
   avatars** interface setting with letter fallback;
-- favorites that stay in sync between My contacts and search, holding-wide
-  global mode and organization groups;
+- owner-bound favorites and locally entered contact fields, with My contacts
+  and search sharing the current verified selection; holding-wide global mode
+  and organization groups;
 - **Find and remove** duplicate cleanup with a preview of duplicate groups and
   extra accounts, without modifying Active Directory;
-- AES-256-GCM encryption at rest for the SQLite cache, `config.json` and the
-  application log; AD passwords and encryption keys stay in the OS keyring;
+- AES-256-GCM encryption at rest for the SQLite cache, `config.json`,
+  local contact annotations and the application log; AD passwords and encryption keys stay in the OS keyring;
   the WebView profile is removed at startup and on exit, and the legacy
   window-state file is deleted;
 - 35 interface languages, including English name transliteration in QR vCards,

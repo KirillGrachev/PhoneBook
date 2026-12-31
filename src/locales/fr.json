@@ -100,7 +100,14 @@
     "open": "Ouvrir les contacts",
     "quit": "Quitter"
   },
+  "annotations": {
+    "legacyNotice": "Les anciens favoris et champs saisis localement restent chiffrés. Ajoutez-les à nouveau pour l’annuaire actuel.",
+    "unavailable": "Les données de contact locales ne sont pas disponibles. Les champs de l’annuaire restent accessibles.",
+    "saveFailed": "L’enregistrement de la modification locale n’a pas pu être confirmé.",
+    "retry": "Réessayer"
+  },
   "sync": {
+    "verificationRequired": "L’accès à l’annuaire doit être vérifié à nouveau.",
     "running": "Synchronisation avec AD…",
     "progress": "Enregistrements récupérés : {{count}}",
     "firstRun": "Première synchronisation Active Directory",

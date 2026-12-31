@@ -9,6 +9,7 @@ import { getContactsService } from '@/services/ContactsService';
 import { ContactSearchEngine } from '@/services/ContactSearchEngine';
 import { favoriteResultsChanged, loadFavoriteSet, MAX_CACHED_SAVED_CONTACTS } from '@/services/favoriteContacts';
 import { useAppStore } from '@/store/useAppStore';
+import { guardDirectoryResult, useDirectoryVisibility } from '@/api/directoryVisibility';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import type { TabType, Contact } from '@/types';
 
@@ -64,6 +65,7 @@ export function useContactsList(
 ): ContactsListResult {
   const { t } = useTranslation();
   const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
   const hideEmptyContacts = useAppStore((state) => state.hideEmptyContacts);
   // The star in "Organization groups" changes the enterprise selection; the query key
   // must change, otherwise React Query returns the old cache until restart.
@@ -99,15 +101,22 @@ export function useContactsList(
   // Reuse the bounded favorite set across fuzzy terms. The existing ['contacts']
   // invalidations after sync/import refresh it; inactive ID sets expire immediately.
   const favoriteSet = useQuery({
-    enabled: fuzzyFavorites,
-    queryKey: ['contacts', 'favorite-set', { ids: savedKey, hideEmptyContacts, testMode }],
-    queryFn: ({ signal }) => loadFavoriteSet(getContactsService(), savedKey, hideEmptyContacts, signal),
+    enabled: visibility.available && fuzzyFavorites,
+    queryKey: [
+      'contacts',
+      'favorite-set',
+      { ids: savedKey, hideEmptyContacts, testMode, generation: visibility.generation },
+    ],
+    queryFn: ({ signal }) => {
+      const load = () => loadFavoriteSet(getContactsService(), savedKey, hideEmptyContacts, signal);
+      return testMode ? load() : guardDirectoryResult(load, visibility);
+    },
     staleTime: 30_000,
     gcTime: 0,
   });
 
   const query = useInfiniteQuery({
-    enabled: hasQuery && !fuzzyFavorites,
+    enabled: visibility.available && hasQuery && !fuzzyFavorites,
     queryKey: [
       'contacts',
       'search',
@@ -119,22 +128,25 @@ export function useContactsList(
         enterpriseGroupId,
         savedKey,
         testMode,
+        generation: visibility.generation,
         hideEmptyContacts,
       },
     ],
     queryFn: async (context) => {
       const cursor = context.pageParam;
-      const page = await getContactsService().search({
-        activeTab: effectiveTab,
-        search: debouncedSearch,
-        organization: effectiveOrg,
-        organizations: phoneSearch ? null : selectedGroupOrgs,
-        savedIds: savedKey,
-        limit: CONTACTS_PAGE_SIZE,
-        offset: typeof cursor === 'number' ? cursor : cursor.offset,
-        signal: context.signal,
-        hideEmpty: hideEmptyContacts,
-      });
+      const load = () =>
+        getContactsService().search({
+          activeTab: effectiveTab,
+          search: debouncedSearch,
+          organization: effectiveOrg,
+          organizations: phoneSearch ? null : selectedGroupOrgs,
+          savedIds: savedKey,
+          limit: CONTACTS_PAGE_SIZE,
+          offset: typeof cursor === 'number' ? cursor : cursor.offset,
+          signal: context.signal,
+          hideEmpty: hideEmptyContacts,
+        });
+      const page = await (testMode ? load() : guardDirectoryResult(load, visibility));
       if (typeof cursor !== 'number' && cursor.generation !== page.directoryGeneration) {
         throw favoriteResultsChanged();
       }
@@ -147,7 +159,13 @@ export function useContactsList(
       return lastPage.directoryGeneration ? { offset: loaded, generation: lastPage.directoryGeneration } : loaded;
     },
     // Never temporarily display a different saved selection after IDs change.
-    placeholderData: effectiveTab === 'local' ? undefined : keepPreviousData,
+    placeholderData:
+      effectiveTab === 'local'
+        ? undefined
+        : (previous, previousQuery) => {
+            const key = previousQuery?.queryKey[2] as { generation?: number } | undefined;
+            return key?.generation === visibility.generation ? keepPreviousData(previous) : undefined;
+          },
     staleTime: 30_000,
   });
 
@@ -173,10 +191,10 @@ export function useContactsList(
   }, [isFetching, debouncedSearch, t]);
 
   const contacts = useMemo(() => {
-    if (!hasQuery) return [];
+    if (!visibility.available || !hasQuery) return [];
     if (fuzzyFavorites) return favoriteSet.data?.filter((contact) => localSearch.match(contact, debouncedSearch)) ?? [];
     return query.data?.pages.flatMap((page) => page.contacts) ?? [];
-  }, [hasQuery, fuzzyFavorites, favoriteSet.data, debouncedSearch, query.data]);
+  }, [visibility.available, hasQuery, fuzzyFavorites, favoriteSet.data, debouncedSearch, query.data]);
   // The sidebar virtualizes contact rows. A filtered bounded set is already
   // complete, so fuzzy search does not need another IPC request on scroll.
   const total = fuzzyFavorites ? contacts.length : hasQuery ? (query.data?.pages[0]?.total ?? 0) : 0;

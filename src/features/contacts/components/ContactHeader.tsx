@@ -7,6 +7,9 @@ import { useContactPhoto } from '@/features/contacts/hooks/useContactData';
 import { devLog } from '@/lib/devlog';
 import { personNameForLanguage } from '@/lib/transliteration';
 import { useAppStore } from '@/store/useAppStore';
+import { currentDirectorySnapshot, useDirectoryVisibility } from '@/api/directoryVisibility';
+import { useRef, useState } from 'react';
+import { useAnnotationActions, useContactAnnotation } from '@/features/contacts/hooks/useAnnotations';
 import type { Contact } from '@/types';
 
 interface ContactHeaderProps {
@@ -19,19 +22,41 @@ interface ContactHeaderProps {
 /** The contact card header: avatar, name, actions, "add to my contacts". */
 export function ContactHeader({ contact, onWrite, onActionClick }: ContactHeaderProps) {
   const { t, i18n } = useTranslation();
+  const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
+  const mountedVisibility = useRef(visibility).current;
   const displayName = personNameForLanguage(contact.fullName, i18n.language);
   const { data: photoUrl } = useContactPhoto(contact.id);
-  // Favorite state is read directly from the store so the button always reflects
-  // the latest savedContactIds, even if the parent re-renders with a stale prop.
-  const isSaved = useAppStore((state) => state.savedContactIds.includes(contact.id));
-  const toggleSavedContact = useAppStore((state) => state.toggleSavedContact);
+  const annotation = useContactAnnotation(contact.id);
+  const isSaved = annotation.favorite;
+  const toggleDemoFavorite = useAppStore((state) => state.toggleSavedContact);
+  const changeAnnotation = useAnnotationActions();
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
   const details = [contact.jobTitle, contact.department, contact.organization].filter((value): value is string =>
     Boolean(value && value.trim()),
   );
 
-  const handleToggleSave = () => {
+  const handleToggleSave = async () => {
+    if (busyRef.current || !annotation.canEdit || (!testMode && !currentDirectorySnapshot(mountedVisibility))) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      if (testMode) toggleDemoFavorite(contact.id);
+      else {
+        await changeAnnotation(contact.id, { kind: 'favorite', value: !isSaved }, mountedVisibility);
+        if (!currentDirectorySnapshot(mountedVisibility)) return;
+        const state = useAppStore.getState();
+        if (isSaved && state.activeTab === 'local' && state.selectedId === contact.id) state.setSelectedId(null);
+      }
+    } catch {
+      if (testMode || currentDirectorySnapshot(mountedVisibility)) toast.error(t('annotations.saveFailed'));
+      return;
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
     devLog('favorite', { saved: !isSaved });
-    toggleSavedContact(contact.id);
     if (isSaved) {
       toast.success(t('removedFromContacts', { name: displayName }), {
         id: 'favorite-toggle-toast',
@@ -97,7 +122,9 @@ export function ContactHeader({ contact, onWrite, onActionClick }: ContactHeader
         </div>
         <button
           type="button"
-          onClick={handleToggleSave}
+          onClick={() => void handleToggleSave()}
+          disabled={busy || !annotation.canEdit}
+          aria-busy={busy}
           className={`flex w-full items-center justify-center gap-2 h-[40px] rounded-[10px] transition-all duration-300 shadow-sm no-ring cursor-pointer ${
             isSaved
               ? 'bg-primary/15 text-primary hover:bg-primary/25 font-medium border-transparent'

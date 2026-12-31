@@ -100,7 +100,14 @@
     "open": "Open Contacts",
     "quit": "Quit"
   },
+  "annotations": {
+    "legacyNotice": "Earlier favorites and locally entered fields are retained encrypted. Add them again for the current directory.",
+    "unavailable": "Local contact data is unavailable. Directory fields remain available.",
+    "saveFailed": "The local change could not be confirmed as saved.",
+    "retry": "Retry"
+  },
   "sync": {
+    "verificationRequired": "Directory access must be verified again.",
     "running": "Syncing with AD…",
     "progress": "Records fetched: {{count}}",
     "firstRun": "First Active Directory synchronization",

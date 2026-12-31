@@ -791,6 +791,9 @@ fn reader_without_schema_falls_back_to_main_connection() {
         path: None,
         key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
         search_generation: Arc::new(AtomicU64::new(0)),
+        visibility_epoch: Arc::new(AtomicU64::new(0)),
+        visibility_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        visibility_listener: Arc::new(Mutex::new(None)),
         search_cache: Arc::new(Mutex::new(SearchCache::default())),
         // An empty DB without a schema behaves like a broken shared-cache reader.
         readers: Arc::new(Mutex::new(vec![
@@ -1302,6 +1305,9 @@ fn encrypted_container_full_lifecycle() {
         path: Some(path.clone()),
         key: Arc::new(key.clone()),
         search_generation: Arc::new(AtomicU64::new(0)),
+        visibility_epoch: Arc::new(AtomicU64::new(0)),
+        visibility_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        visibility_listener: Arc::new(Mutex::new(None)),
         search_cache: Arc::new(Mutex::new(SearchCache::default())),
         readers: Arc::new(Mutex::new(Vec::new())),
     };
@@ -1336,6 +1342,9 @@ fn encrypted_container_full_lifecycle() {
                 path: None,
                 key: Arc::new(zeroize::Zeroizing::new([0u8; 32])),
                 search_generation: Arc::new(AtomicU64::new(0)),
+                visibility_epoch: Arc::new(AtomicU64::new(0)),
+                visibility_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                visibility_listener: Arc::new(Mutex::new(None)),
                 search_cache: Arc::new(Mutex::new(SearchCache::default())),
                 readers: Arc::new(Mutex::new(Vec::new())),
             };
@@ -1543,9 +1552,7 @@ fn schema_version_mismatch_recreates_cache() {
     let conn = Connection::open_in_memory().expect("conn");
     Db::apply_pragmas(&conn).expect("pragmas");
     conn.execute_batch(CREATE_SCHEMA).expect("schema");
-    conn.pragma_update(None, "user_version", 42).expect("stamp");
-    conn.execute("INSERT INTO sources (name) VALUES ('КМАруда')", [])
-        .expect("row");
+    conn.pragma_update(None, "user_version", 5).expect("stamp");
 
     ensure_schema(&conn).expect("ensure");
 
@@ -1577,19 +1584,10 @@ fn mixed_schema_structure_self_heals() {
     // external file fails with "no such column: kind".
     let conn = Connection::open_in_memory().expect("conn");
     Db::apply_pragmas(&conn).expect("pragmas");
-    ensure_schema(&conn).expect("ensure");
-    conn.execute_batch(
-        "DROP TABLE sync_meta;
-         DROP TABLE users;
-         DROP TABLE sources;
-         CREATE TABLE sources (
-             id   INTEGER PRIMARY KEY,
-             name TEXT NOT NULL UNIQUE
-         );",
-    )
-    .expect("имитация смешанной сборки");
-    conn.execute("INSERT INTO sources (name) VALUES ('КМАруда')", [])
-        .expect("row");
+    conn.execute_batch("CREATE TABLE sources(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE);")
+        .unwrap();
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .unwrap();
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
@@ -1619,8 +1617,6 @@ fn missing_pager_column_self_heals() {
     let conn = Connection::open_in_memory().expect("conn");
     Db::apply_pragmas(&conn).expect("pragmas");
     ensure_schema(&conn).expect("ensure");
-    conn.execute("INSERT INTO sources (name) VALUES ('КМАруда')", [])
-        .expect("row");
     conn.execute_batch("ALTER TABLE users DROP COLUMN pager")
         .expect("drop pager");
 
@@ -2341,6 +2337,9 @@ fn deferred_org_write_does_not_persist_until_flush() {
         path: Some(path.clone()),
         key: std::sync::Arc::new(key.clone()),
         search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        visibility_epoch: Arc::new(AtomicU64::new(0)),
+        visibility_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        visibility_listener: Arc::new(Mutex::new(None)),
         search_cache: std::sync::Arc::new(std::sync::Mutex::new(SearchCache::default())),
         readers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
@@ -2372,6 +2371,9 @@ fn deferred_org_write_does_not_persist_until_flush() {
         path: None,
         key: std::sync::Arc::new(key),
         search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        visibility_epoch: Arc::new(AtomicU64::new(0)),
+        visibility_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        visibility_listener: Arc::new(Mutex::new(None)),
         search_cache: std::sync::Arc::new(std::sync::Mutex::new(SearchCache::default())),
         readers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
@@ -2670,7 +2672,9 @@ fn directory_cursor_commit_uses_pre_query_watermark_and_invalidates_legacy_write
         .apply_directory_selection_deferred(source, &[bogus], &stale)
         .is_err());
     assert!(db.get_by_id("unexpected-guid").is_err());
-    assert!(db.get_by_id("shared-guid").is_ok());
+    // Downgraded metadata writes now invalidate display ownership too.
+    assert!(db.get_by_id("shared-guid").is_err());
+    assert_eq!(table_count(&db, "users"), 1);
     let fallback = DirectoryCommit::plan(owner, None, None, false);
     db.apply_directory_selection_deferred(source, &[], &fallback)
         .unwrap();
@@ -2726,4 +2730,1000 @@ fn directory_cursor_and_rows_roll_back_together_on_failed_delta() {
         .is_err());
     assert!(db.directory_cursor(source).unwrap().as_ref() == Some(&before));
     assert!(db.get_by_id("old").is_ok() && db.get_by_id("new").is_err());
+}
+
+#[test]
+fn display_owner_hides_warmed_search_card_photo_saved_ids_and_preserves_rows() {
+    use crate::services::directory_cursor::DirectoryCommit;
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic A";
+    let token = [9; 16];
+    let owner = DisplayOwner {
+        token,
+        durable: true,
+    };
+    let full = DirectoryCommit::plan([1; 16], None, None, false);
+    let mut secret = record(
+        "hidden-guid",
+        "Private Fixture",
+        "Private Contact",
+        "Private Department",
+        "11",
+    );
+    secret.photo = Some(vec![1, 2, 3]);
+    db.apply_owned_directory_selection_deferred(source, &[secret], &full, owner)
+        .unwrap();
+    db.replace_org_users(
+        "Synthetic B",
+        &[record(
+            "visible-guid",
+            "Public Fixture",
+            "Public Contact",
+            "IT",
+            "22",
+        )],
+    )
+    .unwrap();
+    let query = SearchParams {
+        query: Some("Private".into()),
+        ..Default::default()
+    };
+    assert_eq!(db.search(query.clone()).unwrap().total, 1);
+    assert_eq!(db.get_photo("hidden-guid").unwrap(), Some(vec![1, 2, 3]));
+    let epoch = db.visibility_epoch().unwrap();
+    db.hide_directory_source(source).unwrap();
+    assert!(db.check_visibility_epoch(epoch).is_err());
+    assert_eq!(table_count(&db, "users"), 2);
+    assert_eq!(db.count().unwrap(), 1);
+    assert_eq!(db.search(query).unwrap().total, 0);
+    assert_eq!(
+        db.search(SearchParams {
+            ids: Some(vec!["hidden-guid".into(), "visible-guid".into()]),
+            ..Default::default()
+        })
+        .unwrap()
+        .total,
+        1
+    );
+    assert!(db.get_by_id("hidden-guid").is_err());
+    assert_eq!(db.get_photo("hidden-guid").unwrap(), None);
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["Public Fixture".to_string()]
+    );
+    assert_eq!(db.ad_duplicates().unwrap().len(), 1);
+    assert!(!db.restore_display_owner(source, &[8; 16]).unwrap());
+    assert!(db.restore_display_owner(source, &token).unwrap());
+    assert_eq!(db.count().unwrap(), 2);
+    // Simulate startup reset using exact same primitive as Db::open.
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        super::ownership::reset_runtime_visibility(&conn).unwrap();
+    }
+    db.visibility_changed();
+    assert_eq!(db.count().unwrap(), 0);
+    assert!(!db
+        .restore_display_owner("Synthetic B", &super::ownership::FIXTURE_OWNER.token)
+        .unwrap());
+    assert!(db.restore_display_owner(source, &token).unwrap());
+    assert_eq!(db.count().unwrap(), 1);
+}
+
+#[test]
+fn display_owner_rejects_delta_from_hidden_or_different_owner_without_row_changes() {
+    use crate::services::directory_cursor::{DirectoryCommit, DirectoryIdentity};
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic";
+    let token = [9; 16];
+    let owner = DisplayOwner {
+        token,
+        durable: true,
+    };
+    let identity = |watermark| DirectoryIdentity {
+        digest: [2; 32],
+        watermark,
+    };
+    let full = DirectoryCommit::plan([1; 16], None, Some(&identity(100)), false);
+    db.apply_owned_directory_selection_deferred(
+        source,
+        &[record("initial", "Fixture", "Initial", "IT", "11")],
+        &full,
+        owner,
+    )
+    .unwrap();
+    let prior = db.directory_cursor(source).unwrap().unwrap();
+    let delta = DirectoryCommit::plan([1; 16], Some(&prior), Some(&identity(101)), false);
+    let changed = [record("wrong", "Fixture", "Wrong", "IT", "22")];
+    let different = DisplayOwner {
+        token: [8; 16],
+        durable: true,
+    };
+    assert!(db
+        .apply_owned_directory_selection_deferred(source, &changed, &delta, different)
+        .is_err());
+    db.hide_directory_source(source).unwrap();
+    assert!(db
+        .apply_owned_directory_selection_deferred(source, &changed, &delta, owner)
+        .is_err());
+    assert_eq!(table_count(&db, "users"), 1);
+    assert_eq!(db.directory_cursor(source).unwrap().unwrap().watermark, 100);
+    assert_eq!(db.count().unwrap(), 0);
+    assert!(db.restore_display_owner(source, &token).unwrap());
+    db.apply_owned_directory_selection_deferred(source, &changed, &delta, owner)
+        .unwrap();
+    assert_eq!(db.count().unwrap(), 2);
+}
+
+#[test]
+fn external_source_collision_cannot_relabel_hidden_directory_cache() {
+    let db = Db::open_in_memory().unwrap();
+    db.replace_org_users(
+        "Reserved",
+        &[record("private", "Fixture", "Private", "IT", "11")],
+    )
+    .unwrap();
+    db.hide_directory_source("Reserved").unwrap();
+    db.replace_external_users(
+        "Existing",
+        &[record("external", "Public", "External", "IT", "22")],
+    )
+    .unwrap();
+    assert!(db
+        .replace_external_sources(&[(
+            "Reserved".into(),
+            vec![record("new", "Public", "New", "IT", "33")]
+        )])
+        .is_err());
+    assert_eq!(db.source_kind("Reserved").unwrap().as_deref(), Some("ad"));
+    assert_eq!(table_count(&db, "users"), 2);
+    assert!(db.get_by_id("private").is_err());
+    assert!(db.get_by_id("external").is_ok());
+}
+
+#[test]
+fn visible_company_label_never_uses_hidden_or_removed_source_variant() {
+    let db = Db::open_in_memory().unwrap();
+    // Same normalized key, distinct case/spacing. The lexically larger hidden
+    // spelling must not leak via a shared canonical lookup, even after removal.
+    db.replace_org_users("A", &[record("a", "fixture", "A", "IT", "11")])
+        .unwrap();
+    db.replace_org_users("B", &[record("b", "Fixture", "B", "IT", "22")])
+        .unwrap();
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["fixture".to_string()]
+    );
+    db.hide_directory_source("A").unwrap();
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["Fixture".to_string()]
+    );
+    assert_eq!(
+        db.get_by_id("b").unwrap().company.as_deref(),
+        Some("Fixture")
+    );
+    db.replace_org_users("A", &[]).unwrap();
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["Fixture".to_string()]
+    );
+    assert_eq!(
+        db.get_by_id("b").unwrap().company.as_deref(),
+        Some("Fixture")
+    );
+    // A replacement row with identical GUID and numeric USN must still prove
+    // its actual label; no stale hidden spelling survives the update.
+    db.replace_org_users("B", &[record("b", "FIXTURE", "B", "IT", "22")])
+        .unwrap();
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["FIXTURE".to_string()]
+    );
+    assert_eq!(table_count(&db, "user_company_label"), 1);
+    assert_eq!(table_count(&db, "org_source_label"), 1);
+}
+
+#[test]
+fn old_row_writer_invalidates_label_and_full_rebuilds_exact_provenance() {
+    let db = Db::open_in_memory().unwrap();
+    let user = || record("external", "Fixture", "External", "IT", "11");
+    db.replace_external_users("External", &[user()]).unwrap();
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["Fixture".to_string()]
+    );
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute(
+            "UPDATE users SET updated_at=updated_at WHERE object_guid='external'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(table_count(&db, "user_company_label"), 0);
+    assert_eq!(table_count(&db, "org_source_label"), 0);
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["fixture".to_string()]
+    );
+    db.replace_external_users("External", &[user()]).unwrap();
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["Fixture".to_string()]
+    );
+    db.clear_external_users().unwrap();
+    assert_eq!(table_count(&db, "user_company_label"), 0);
+    assert_eq!(table_count(&db, "org_source_label"), 0);
+}
+
+#[test]
+fn source_label_delete_recomputes_indexed_maximum_and_handles_source_cascade() {
+    let db = Db::open_in_memory().unwrap();
+    db.replace_external_sources(&[(
+        "File".into(),
+        vec![
+            record("a", "fixture", "First", "IT", "11"),
+            record("b", "Fixture", "Second", "IT", "22"),
+        ],
+    )])
+    .unwrap();
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["fixture".to_string()]
+    );
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute("DELETE FROM users WHERE object_guid='a'", [])
+            .unwrap();
+    }
+    assert_eq!(
+        db.list_organizations().unwrap(),
+        vec!["Fixture".to_string()]
+    );
+    db.replace_external_sources(&[]).unwrap();
+    assert_eq!(table_count(&db, "user_company_label"), 0);
+    assert_eq!(table_count(&db, "org_source_label"), 0);
+}
+
+#[test]
+fn filtered_external_basis_restores_only_exact_durable_owners_and_same_config() {
+    use crate::services::directory_cursor::DirectoryCommit;
+    let db = Db::open_in_memory().unwrap();
+    let owner = DisplayOwner {
+        token: [9; 16],
+        durable: true,
+    };
+    let full = DirectoryCommit::plan([1; 16], None, None, true);
+    let source = "AD fixture";
+    db.apply_owned_directory_selection_deferred(
+        source,
+        &[record("ad", "Fixture", "AD", "IT", "11")],
+        &full,
+        owner,
+    )
+    .unwrap();
+    let external = [(
+        "XML fixture".into(),
+        vec![record("xml", "XML", "XML", "IT", "22")],
+    )];
+    let digest = [5; 32];
+    db.replace_external_sources_with_provenance(
+        &external,
+        db.external_snapshot().unwrap(),
+        true,
+        Some(&digest),
+        Some(&[Some([7; 32])]),
+    )
+    .unwrap();
+    assert_eq!(db.external_count().unwrap(), 1);
+    // Exact same authenticated full with identical rows does not hide a
+    // valid filtered external cache unnecessarily.
+    db.apply_owned_directory_selection_deferred(
+        source,
+        &[record("ad", "Fixture", "AD", "IT", "11")],
+        &full,
+        owner,
+    )
+    .unwrap();
+    assert_eq!(db.external_count().unwrap(), 1);
+    db.reset_directory_visibility_for_startup().unwrap();
+    assert_eq!(db.count().unwrap(), 0);
+    assert!(db.restore_display_owner(source, &owner.token).unwrap());
+    assert!(!db.restore_external_basis(&[6; 32]).unwrap());
+    assert_eq!(db.external_count().unwrap(), 0);
+    assert!(db.restore_external_basis(&digest).unwrap());
+    assert_eq!(db.external_count().unwrap(), 1);
+    // A changed identity invalidates the filtered subset, but the row remains.
+    db.hide_directory_source(source).unwrap();
+    assert_eq!(db.external_count().unwrap(), 0);
+    assert!(db.external_cache_pending().unwrap());
+    assert_eq!(table_count(&db, "users"), 2);
+    assert!(db.restore_display_owner(source, &owner.token).unwrap());
+    assert!(!db.restore_external_basis(&digest).unwrap());
+    assert_eq!(db.external_count().unwrap(), 0);
+}
+
+#[test]
+fn external_suppression_commit_rejects_stale_directory_snapshot_and_keeps_rows() {
+    let db = Db::open_in_memory().unwrap();
+    db.replace_org_users("AD", &[record("ad", "Fixture", "AD", "IT", "11")])
+        .unwrap();
+    let external = [(
+        "XML".into(),
+        vec![record("old", "XML", "Old XML", "IT", "22")],
+    )];
+    db.replace_external_sources_checked(
+        &external,
+        db.external_snapshot().unwrap(),
+        true,
+        Some(&[5; 32]),
+    )
+    .unwrap();
+    let stale = db.external_snapshot().unwrap();
+    assert_eq!(db.ad_duplicates().unwrap().len(), 1);
+    db.hide_directory_source("AD").unwrap();
+    let replacement = [(
+        "XML".into(),
+        vec![record("new", "XML", "New XML", "IT", "33")],
+    )];
+    assert!(db
+        .replace_external_sources_checked(&replacement, stale, true, Some(&[5; 32]))
+        .is_err());
+    assert_eq!(table_count(&db, "users"), 2);
+    assert!(db.get_by_id("old").is_err());
+    assert!(db.get_by_id("new").is_err());
+    assert!(db.ad_duplicates().unwrap().is_empty());
+    db.replace_external_sources_checked(
+        &replacement,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&[5; 32]),
+    )
+    .unwrap();
+    assert!(db.get_by_id("new").is_ok());
+    db.hide_directory_source("AD").unwrap();
+    assert!(db.get_by_id("new").is_ok());
+}
+
+#[test]
+fn legacy_ad_row_mutation_invalidates_external_basis_even_without_metadata_update() {
+    use crate::services::directory_cursor::DirectoryCommit;
+    let db = Db::open_in_memory().unwrap();
+    let owner = DisplayOwner {
+        token: [9; 16],
+        durable: true,
+    };
+    let full = DirectoryCommit::plan([1; 16], None, None, true);
+    db.apply_owned_directory_selection_deferred(
+        "AD",
+        &[record("ad", "Fixture", "AD", "IT", "11")],
+        &full,
+        owner,
+    )
+    .unwrap();
+    let external = [("XML".into(), vec![record("xml", "XML", "XML", "IT", "22")])];
+    db.replace_external_sources_checked(
+        &external,
+        db.external_snapshot().unwrap(),
+        true,
+        Some(&[5; 32]),
+    )
+    .unwrap();
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute("DELETE FROM users WHERE object_guid='ad'", [])
+            .unwrap();
+    }
+    db.reset_directory_visibility_for_startup().unwrap();
+    assert!(db.restore_display_owner("AD", &owner.token).unwrap());
+    assert!(!db.restore_external_basis(&[5; 32]).unwrap());
+    assert_eq!(db.external_count().unwrap(), 0);
+    assert_eq!(table_count(&db, "users"), 1);
+}
+#[test]
+fn visibility_failure_stays_blocked_until_explicit_consistent_recovery() {
+    let db = Db::open_in_memory().unwrap();
+    db.replace_org_users("A", &[record("a", "Fixture", "A", "IT", "11")])
+        .unwrap();
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER reject_visibility_delete BEFORE DELETE ON ad_cache_visible BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+    }
+    assert!(db.hide_directory_source("A").is_err());
+    assert!(!db.directory_visibility().available);
+    assert!(db.count().is_err());
+    assert!(db.hide_directory_source("A").is_err());
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute_batch("DROP TRIGGER reject_visibility_delete;")
+            .unwrap();
+    }
+    db.hide_all_directory_sources().unwrap();
+    assert!(db.directory_visibility().available);
+    assert_eq!(db.count().unwrap(), 0);
+    assert_eq!(table_count(&db, "users"), 1);
+}
+
+#[test]
+fn external_annotation_exact_origin_and_row_proof_preserve_only_current_instance() {
+    let db = Db::open_in_memory().unwrap();
+    let config = [5; 32];
+    let origin = [Some([6; 32])];
+    let initial = [(
+        "XML fixture".into(),
+        vec![record("xml", "Old contact", "XML", "IT", "11")],
+    )];
+    db.replace_external_sources_with_provenance(
+        &initial,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&config),
+        Some(&origin),
+    )
+    .unwrap();
+    let first = db.annotation_owners(&["xml"]).unwrap()["xml"];
+    let epoch = db.visibility_epoch().unwrap();
+    db.replace_external_sources_with_provenance(
+        &initial,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&config),
+        Some(&origin),
+    )
+    .unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap()["xml"] == first);
+    assert_eq!(db.visibility_epoch().unwrap(), epoch);
+    db.reset_directory_visibility_for_startup().unwrap();
+    db.retire_unverified_external_annotations(&config).unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap().is_empty());
+    assert!(db.restore_external_basis(&config).unwrap());
+    assert!(db.annotation_owners(&["xml"]).unwrap()["xml"] == first);
+    let changed = [(
+        "XML fixture".into(),
+        vec![record("xml", "Different contact", "XML", "IT", "99")],
+    )];
+    db.replace_external_sources_with_provenance(
+        &changed,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&config),
+        Some(&origin),
+    )
+    .unwrap();
+    let second = db.annotation_owners(&["xml"]).unwrap()["xml"];
+    assert!(second != first);
+    assert!(db.visibility_epoch().unwrap() > epoch);
+    db.replace_external_sources_with_provenance(
+        &initial,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&config),
+        Some(&origin),
+    )
+    .unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap()["xml"] != first);
+    // Same GUID and fields from another actual origin cannot adopt prior data.
+    let before = db.annotation_owners(&["xml"]).unwrap()["xml"];
+    db.replace_external_sources_with_provenance(
+        &initial,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&config),
+        Some(&[Some([7; 32])]),
+    )
+    .unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap()["xml"] != before);
+}
+
+#[test]
+fn external_annotation_unknown_origin_is_process_only_and_config_aba_retires_tokens() {
+    let db = Db::open_in_memory().unwrap();
+    let data = [(
+        "XML".into(),
+        vec![record("xml", "Fixture", "XML", "IT", "11")],
+    )];
+    let digest = [5; 32];
+    db.replace_external_sources_with_provenance(
+        &data,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&digest),
+        Some(&[None]),
+    )
+    .unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap().contains_key("xml"));
+    db.reset_directory_visibility_for_startup().unwrap();
+    db.retire_unverified_external_annotations(&digest).unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap().is_empty());
+    assert_eq!(table_count(&db, "users"), 1);
+    let origin = [Some([6; 32])];
+    db.replace_external_sources_with_provenance(
+        &data,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&digest),
+        Some(&origin),
+    )
+    .unwrap();
+    let first = db.annotation_owners(&["xml"]).unwrap()["xml"];
+    let stale = db.external_snapshot().unwrap();
+    db.retire_external_annotations().unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap().is_empty());
+    assert!(db
+        .replace_external_sources_with_provenance(&data, stale, false, Some(&digest), Some(&origin))
+        .is_err());
+    db.retire_external_annotations().unwrap();
+    db.replace_external_sources_with_provenance(
+        &data,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&digest),
+        Some(&origin),
+    )
+    .unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap()["xml"] != first);
+}
+
+#[test]
+fn external_annotation_colliding_guid_rolls_back_before_cache_replacement() {
+    let db = Db::open_in_memory().unwrap();
+    let data = [(
+        "XML".into(),
+        vec![record("xml", "Fixture", "XML", "IT", "11")],
+    )];
+    let digest = [5; 32];
+    let origin = [Some([6; 32])];
+    db.replace_external_sources_with_provenance(
+        &data,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&digest),
+        Some(&origin),
+    )
+    .unwrap();
+    let owner = db.annotation_owners(&["xml"]).unwrap()["xml"];
+    let epoch = db.visibility_epoch().unwrap();
+    let collision = [(
+        "XML".into(),
+        vec![
+            record("xml", "Fixture", "XML", "IT", "11"),
+            record("xml", "Other", "XML", "IT", "99"),
+        ],
+    )];
+    assert!(db
+        .replace_external_sources_with_provenance(
+            &collision,
+            db.external_snapshot().unwrap(),
+            false,
+            Some(&digest),
+            Some(&origin)
+        )
+        .is_err());
+    let cross_scope = [
+        ("A".into(), vec![record("xml", "Fixture", "A", "IT", "11")]),
+        ("B".into(), vec![record("xml", "Fixture", "B", "IT", "11")]),
+    ];
+    assert!(db
+        .replace_external_sources_with_provenance(
+            &cross_scope,
+            db.external_snapshot().unwrap(),
+            false,
+            Some(&digest),
+            Some(&[Some([8; 32]), Some([9; 32])])
+        )
+        .is_err());
+    assert_eq!(db.visibility_epoch().unwrap(), epoch);
+    assert_eq!(table_count(&db, "users"), 1);
+    assert!(db.annotation_owners(&["xml"]).unwrap()["xml"] == owner);
+}
+
+#[test]
+fn old_external_writer_cannot_leave_live_annotation_metadata() {
+    let db = Db::open_in_memory().unwrap();
+    let data = [(
+        "XML".into(),
+        vec![record("xml", "Fixture", "XML", "IT", "11")],
+    )];
+    db.replace_external_sources_with_provenance(
+        &data,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&[5; 32]),
+        Some(&[Some([6; 32])]),
+    )
+    .unwrap();
+    assert!(db.annotation_owners(&["xml"]).unwrap().contains_key("xml"));
+    let conn = db.conn_for_tests().lock().unwrap();
+    conn.execute(
+        "UPDATE users SET display_name='Changed fixture' WHERE object_guid='xml'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(db.annotation_owners(&["xml"]).unwrap().is_empty());
+    assert_eq!(table_count(&db, "users"), 1);
+}
+
+#[test]
+fn cross_source_guid_collision_rolls_back_full_and_delta_without_retiring_owner() {
+    use crate::services::directory_cursor::{DirectoryCommit, DirectoryIdentity};
+    let db = Db::open_in_memory().unwrap();
+    let a = DisplayOwner {
+        token: [8; 16],
+        durable: true,
+    };
+    let b = DisplayOwner {
+        token: [9; 16],
+        durable: true,
+    };
+    let identity = |watermark| DirectoryIdentity {
+        digest: [3; 32],
+        watermark,
+    };
+    let full = DirectoryCommit::plan([1; 16], None, Some(&identity(100)), false);
+    db.apply_owned_directory_selection_deferred(
+        "A",
+        &[record("shared", "A", "Owner A", "IT", "11")],
+        &full,
+        a,
+    )
+    .unwrap();
+    db.apply_owned_directory_selection_deferred(
+        "B",
+        &[record("existing-b", "B", "Owner B", "IT", "22")],
+        &full,
+        b,
+    )
+    .unwrap();
+    let before = db.directory_cursor("B").unwrap().unwrap();
+    let epoch = db.visibility_epoch().unwrap();
+    let annotation = db.annotation_owners(&["shared"]).unwrap();
+    let mut incoming = (0..2000)
+        .map(|i| record(&format!("new-b-{i}"), "B", "Synthetic", "IT", "33"))
+        .collect::<Vec<_>>();
+    incoming.push(record("shared", "B", "Wrong owner", "IT", "44"));
+    let delta = DirectoryCommit::plan([1; 16], Some(&before), Some(&identity(101)), false);
+    for plan in [&full, &delta] {
+        assert!(db
+            .apply_owned_directory_selection_deferred("B", &incoming, plan, b)
+            .is_err());
+        assert_eq!(db.count().unwrap(), 2);
+        assert!(db.directory_cursor("B").unwrap().as_ref() == Some(&before));
+        assert_eq!(db.visibility_epoch().unwrap(), epoch);
+        assert!(db.annotation_owners(&["shared"]).unwrap() == annotation);
+        assert!(db.get_by_id("new-b-0").is_err());
+        assert!(db.get_by_id("existing-b").is_ok());
+    }
+    let xml = [(
+        "XML".into(),
+        vec![record("external-only", "XML", "XML", "IT", "55")],
+    )];
+    db.replace_external_sources_with_provenance(
+        &xml,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&[4; 32]),
+        Some(&[Some([5; 32])]),
+    )
+    .unwrap();
+    assert!(db
+        .apply_owned_directory_selection_deferred(
+            "B",
+            &[record("external-only", "B", "Wrong", "IT", "55")],
+            &full,
+            b
+        )
+        .is_err());
+    assert!(db
+        .replace_external_sources_with_provenance(
+            &[(
+                "XML".into(),
+                vec![record("shared", "XML", "Wrong", "IT", "55")]
+            )],
+            db.external_snapshot().unwrap(),
+            false,
+            Some(&[4; 32]),
+            Some(&[Some([5; 32])])
+        )
+        .is_err());
+    assert_eq!(db.count().unwrap(), 3);
+}
+
+#[test]
+fn same_owner_contact_changes_retire_actions_but_identical_full_and_empty_delta_do_not() {
+    use crate::services::directory_cursor::{DirectoryCommit, DirectoryIdentity};
+    let db = Db::open_in_memory().unwrap();
+    let owner = DisplayOwner {
+        token: [8; 16],
+        durable: true,
+    };
+    let identity = |watermark| DirectoryIdentity {
+        digest: [3; 32],
+        watermark,
+    };
+    let full = DirectoryCommit::plan([1; 16], None, Some(&identity(100)), false);
+    let row = record("shared", "A", "Original", "IT", "11");
+    db.apply_owned_directory_selection_deferred("A", std::slice::from_ref(&row), &full, owner)
+        .unwrap();
+    let initial = db.visibility_epoch().unwrap();
+    db.apply_owned_directory_selection_deferred("A", std::slice::from_ref(&row), &full, owner)
+        .unwrap();
+    assert_eq!(db.visibility_epoch().unwrap(), initial);
+    let prior = db.directory_cursor("A").unwrap().unwrap();
+    let empty = DirectoryCommit::plan([1; 16], Some(&prior), Some(&identity(101)), false);
+    db.apply_owned_directory_selection_deferred("A", &[], &empty, owner)
+        .unwrap();
+    assert_eq!(db.visibility_epoch().unwrap(), initial);
+    let mut changed = row;
+    changed.email = Some("changed@example.test".into());
+    db.apply_owned_directory_selection_deferred("A", &[changed], &full, owner)
+        .unwrap();
+    assert!(db.check_visibility_epoch(initial).is_err());
+    let changed_epoch = db.visibility_epoch().unwrap();
+    db.apply_owned_directory_selection_deferred("A", &[], &full, owner)
+        .unwrap();
+    assert!(db.check_visibility_epoch(changed_epoch).is_err());
+}
+
+#[test]
+fn raw_external_cache_requires_verified_scope_at_restart_and_retirement_preserves_rows() {
+    let db = Db::open_in_memory().unwrap();
+    let data = [(
+        "XML".into(),
+        vec![record("xml", "XML", "Example", "IT", "11")],
+    )];
+    let digest = [4; 32];
+    db.replace_external_sources_with_provenance(
+        &data,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&digest),
+        Some(&[Some([5; 32])]),
+    )
+    .unwrap();
+    db.reset_directory_visibility_for_startup().unwrap();
+    assert_eq!(db.external_count().unwrap(), 0);
+    assert!(!db.restore_external_basis(&[6; 32]).unwrap());
+    assert!(db.restore_external_basis(&digest).unwrap());
+    assert_eq!(db.external_count().unwrap(), 1);
+    db.hide_external_cache().unwrap();
+    assert_eq!(db.external_count().unwrap(), 0);
+    assert_eq!(table_count(&db, "users"), 1);
+    assert!(!db.restore_external_basis(&digest).unwrap());
+    db.replace_external_sources_with_provenance(
+        &data,
+        db.external_snapshot().unwrap(),
+        false,
+        Some(&digest),
+        Some(&[None]),
+    )
+    .unwrap();
+    assert_eq!(db.external_count().unwrap(), 1);
+    db.reset_directory_visibility_for_startup().unwrap();
+    assert!(!db.restore_external_basis(&digest).unwrap());
+    assert_eq!(table_count(&db, "users"), 1);
+}
+
+#[test]
+fn malformed_nonempty_or_future_schema_is_not_recreated() {
+    use super::schema::{ensure_schema, SCHEMA_VERSION};
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE sources(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE); INSERT INTO sources VALUES(1,'synthetic preserved');").unwrap();
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .unwrap();
+    assert!(ensure_schema(&conn).is_err());
+    assert_eq!(
+        conn.query_row("SELECT name FROM sources WHERE id=1", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "synthetic preserved"
+    );
+    assert!(conn.prepare("SELECT kind FROM sources").is_err());
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    assert!(ensure_schema(&conn).is_err());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM sources", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn malformed_cache_with_unknown_table_is_preserved() {
+    use super::schema::{ensure_schema, SCHEMA_VERSION};
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE sqliteX_private_data(value TEXT); INSERT INTO sqliteX_private_data VALUES('synthetic proof');").unwrap();
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .unwrap();
+    assert!(ensure_schema(&conn).is_err());
+    assert_eq!(
+        conn.query_row("SELECT value FROM sqliteX_private_data", [], |row| row
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "synthetic proof"
+    );
+}
+
+#[test]
+fn indexed_visible_queries_preserve_labels_filters_order_and_hidden_rows() {
+    let db = Db::open_in_memory().unwrap();
+    db.replace_org_users(
+        "Hidden",
+        &[record("hidden", "fixture", "A hidden", "IT", "11")],
+    )
+    .unwrap();
+    db.replace_org_users(
+        "Visible",
+        &[
+            record("b", "Fixture", "Beta", "IT", "22"),
+            record("a", "Fixture", "Alpha", "IT", "33"),
+            record("c", "Another", "Gamma", "IT", "44"),
+        ],
+    )
+    .unwrap();
+    db.hide_directory_source("Hidden").unwrap();
+    assert_eq!(db.count().unwrap(), 3);
+    assert_eq!(table_count(&db, "users"), 4);
+    let browse = db
+        .search(SearchParams {
+            limit: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(browse.total, 3);
+    assert_eq!(
+        browse
+            .items
+            .iter()
+            .map(|r| r.object_guid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert!(browse
+        .items
+        .iter()
+        .all(|r| r.company.as_deref() == Some("Fixture")));
+    let next = db
+        .search(SearchParams {
+            limit: Some(2),
+            offset: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(next.items[0].object_guid, "c");
+    let filtered = db
+        .search(SearchParams {
+            organization: Some("fixture".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(filtered.total, 2);
+    assert!(filtered
+        .items
+        .iter()
+        .all(|r| r.company.as_deref() == Some("Fixture")));
+    let short = db
+        .search(SearchParams {
+            query: Some("Fi".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(short.total, 2);
+    assert!(short
+        .items
+        .iter()
+        .all(|r| r.company.as_deref() == Some("Fixture")));
+    let saved = db
+        .search(SearchParams {
+            ids: Some(vec!["hidden".into(), "b".into(), "a".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(saved.total, 2);
+    assert_eq!(
+        saved
+            .items
+            .iter()
+            .map(|r| r.object_guid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert!(saved
+        .items
+        .iter()
+        .all(|r| r.company.as_deref() == Some("Fixture")));
+    assert!(db.get_by_id("hidden").is_err());
+    let duplicates = db.ad_duplicates().unwrap();
+    assert_eq!(duplicates.len(), 3);
+    assert!(duplicates
+        .iter()
+        .all(|r| r.company.as_deref() != Some("fixture")));
+    // Query-plan evidence: materialize only source IDs; never a per-row
+    // visibility test or full visible contact relation.
+    let conn = db.conn_for_tests().lock().unwrap();
+    let mut stmt = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM visible_users_v2")
+        .unwrap();
+    let plan = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|line| line.contains("LIST SUBQUERY")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| line.contains("idx_users_source")),
+        "{plan:?}"
+    );
+    println!("synthetic visible count plan: {plan:?}");
+}
+
+#[test]
+fn indexed_label_removal_preserves_equal_maximum_until_last_proven_row() {
+    let db = Db::open_in_memory().unwrap();
+    db.replace_org_users(
+        "A",
+        &[
+            record("a", "fixture", "A", "IT", "11"),
+            record("b", "fixture", "B", "IT", "22"),
+            record("c", "Fixture", "C", "IT", "33"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(db.list_organizations().unwrap(), vec!["fixture"]);
+    db.replace_org_users(
+        "A",
+        &[
+            record("b", "fixture", "B", "IT", "22"),
+            record("c", "Fixture", "C", "IT", "33"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(db.list_organizations().unwrap(), vec!["fixture"]);
+    assert_eq!(
+        db.get_by_id("c").unwrap().company.as_deref(),
+        Some("fixture")
+    );
+    db.replace_org_users("A", &[record("c", "Fixture", "C", "IT", "33")])
+        .unwrap();
+    assert_eq!(db.list_organizations().unwrap(), vec!["Fixture"]);
+    assert_eq!(
+        db.get_by_id("c").unwrap().company.as_deref(),
+        Some("Fixture")
+    );
+    assert_eq!(table_count(&db, "org_source_label"), 1);
+}
+
+#[test]
+fn collision_preflight_rejects_orphaned_other_source_id_even_without_source_metadata() {
+    let db = Db::open_in_memory().unwrap();
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO users(object_guid,source_id,display_name,sort_key,updated_at) VALUES('orphan-guid',-900,'Synthetic orphan','synthetic orphan',1); PRAGMA foreign_keys=ON;").unwrap();
+    }
+    let epoch = db.visibility_epoch().unwrap();
+    assert!(db
+        .replace_org_users(
+            "New source",
+            &[record("orphan-guid", "A", "Wrong", "IT", "11")]
+        )
+        .is_err());
+    assert_eq!(db.visibility_epoch().unwrap(), epoch);
+    assert_eq!(table_count(&db, "users"), 1);
+    let conn = db.conn_for_tests().lock().unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT source_id FROM users WHERE object_guid='orphan-guid'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        -900
+    );
 }

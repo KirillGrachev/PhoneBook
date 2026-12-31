@@ -13,6 +13,7 @@ import { useMotionPresets } from '@/lib/motionPresets';
 import { cn } from '@/lib/utils';
 import { getContactsService } from '@/services/ContactsService';
 import { useAppStore } from '@/store/useAppStore';
+import { guardDirectoryResult, useDirectoryVisibility } from '@/api/directoryVisibility';
 
 /** The card field by which the colleague list is opened. */
 export type ColleaguesMode = 'department' | 'title' | 'office';
@@ -50,22 +51,26 @@ export function ColleaguesModal({ isOpen, onClose, mode, value, organization, on
   const { t, i18n } = useTranslation();
   const presets = useMotionPresets();
   const testMode = useAppStore((state) => state.testMode);
+  const visibility = useDirectoryVisibility(testMode);
   const [search, setSearch] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
 
   const { data: page, isLoading } = useQuery({
-    queryKey: ['contacts', 'colleagues', mode, value, organization, testMode],
-    queryFn: ({ signal }) =>
-      getContactsService().search({
-        activeTab: 'global',
-        department: mode === 'department' ? (value ?? undefined) : undefined,
-        title: mode === 'title' ? (value ?? undefined) : undefined,
-        office: mode === 'office' ? (value ?? undefined) : undefined,
-        organization,
-        limit: DEPARTMENT_LIMIT,
-        signal,
-      }),
-    enabled: isOpen && Boolean(value),
+    queryKey: ['contacts', 'colleagues', mode, value, organization, testMode, visibility.generation],
+    queryFn: ({ signal }) => {
+      const load = () =>
+        getContactsService().search({
+          activeTab: 'global',
+          department: mode === 'department' ? (value ?? undefined) : undefined,
+          title: mode === 'title' ? (value ?? undefined) : undefined,
+          office: mode === 'office' ? (value ?? undefined) : undefined,
+          organization,
+          limit: DEPARTMENT_LIMIT,
+          signal,
+        });
+      return testMode ? load() : guardDirectoryResult(load, visibility);
+    },
+    enabled: visibility.available && isOpen && Boolean(value),
     staleTime: 60_000,
   });
 

@@ -100,7 +100,14 @@
     "open": "Iftaħ il-kuntatti",
     "quit": "Oħroġ"
   },
+  "annotations": {
+    "legacyNotice": "Il-favoriti preċedenti u l-oqsma mdaħħla lokalment jinżammu kriptati. Żidhom mill-ġdid għad-direttorju attwali.",
+    "unavailable": "Id-data lokali tal-kuntatti mhijiex disponibbli. L-oqsma tad-direttorju għadhom disponibbli.",
+    "saveFailed": "Ma setax jiġi kkonfermat li l-bidla lokali ġiet issejvjata.",
+    "retry": "Erġa' pprova"
+  },
   "sync": {
+    "verificationRequired": "L-aċċess għad-direttorju jrid jiġi vverifikat mill-ġdid.",
     "running": "Qed issir sinkronizzazzjoni mal-AD…",
     "progress": "Rekords miġbura: {{count}}",
     "firstRun": "L-ewwel sinkronizzazzjoni ma' Active Directory",

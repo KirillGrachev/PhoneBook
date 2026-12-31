@@ -100,7 +100,14 @@
     "open": "Névjegyek megnyitása",
     "quit": "Kilépés"
   },
+  "annotations": {
+    "legacyNotice": "A korábbi kedvencek és helyben megadott mezők titkosítva megmaradnak. Adja hozzá őket újra a jelenlegi címtárhoz.",
+    "unavailable": "A helyi kapcsolati adatok nem érhetők el. A címtár mezői továbbra is rendelkezésre állnak.",
+    "saveFailed": "A helyi módosítás mentését nem sikerült megerősíteni.",
+    "retry": "Újra"
+  },
   "sync": {
+    "verificationRequired": "A címtárhoz való hozzáférést újra ellenőrizni kell.",
     "running": "Szinkronizálás az AD-vel…",
     "progress": "Lekért rekordok száma: {{count}}",
     "firstRun": "Az Active Directory első szinkronizálása",

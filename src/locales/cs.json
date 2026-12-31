@@ -100,7 +100,14 @@
     "open": "Otevřít kontakty",
     "quit": "Ukončit"
   },
+  "annotations": {
+    "legacyNotice": "Dřívější oblíbené kontakty a místně zadaná pole jsou uloženy zašifrovaně. Přidejte je znovu pro aktuální adresář.",
+    "unavailable": "Místní údaje kontaktů nejsou dostupné. Údaje z adresáře zůstávají dostupné.",
+    "saveFailed": "Uložení místní změny se nepodařilo potvrdit.",
+    "retry": "Zkusit znovu"
+  },
   "sync": {
+    "verificationRequired": "Přístup k adresáři je nutné znovu ověřit.",
     "running": "Synchronizace s AD…",
     "progress": "Načteno záznamů: {{count}}",
     "firstRun": "První synchronizace Active Directory",

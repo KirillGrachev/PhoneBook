@@ -100,7 +100,14 @@
     "open": "Contacten openen",
     "quit": "Afsluiten"
   },
+  "annotations": {
+    "legacyNotice": "Eerdere favorieten en lokaal ingevulde velden blijven versleuteld bewaard. Voeg ze opnieuw toe voor de huidige adreslijst.",
+    "unavailable": "Lokale contactgegevens zijn niet beschikbaar. De adreslijstvelden blijven beschikbaar.",
+    "saveFailed": "Het opslaan van de lokale wijziging kon niet worden bevestigd.",
+    "retry": "Opnieuw proberen"
+  },
   "sync": {
+    "verificationRequired": "Toegang tot de adreslijst moet opnieuw worden geverifieerd.",
     "running": "Synchroniseren met AD…",
     "progress": "Opgehaalde records: {{count}}",
     "firstRun": "Eerste Active Directory-synchronisatie",

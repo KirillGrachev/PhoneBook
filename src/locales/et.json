@@ -100,7 +100,14 @@
     "open": "Ava kontaktid",
     "quit": "Välju"
   },
+  "annotations": {
+    "legacyNotice": "Varasemad lemmikud ja kohapeal sisestatud väljad säilitatakse krüpteeritult. Lisage need praegusesse kataloogi uuesti.",
+    "unavailable": "Kohalikud kontaktandmed pole saadaval. Kataloogi väljad jäävad kättesaadavaks.",
+    "saveFailed": "Kohaliku muudatuse salvestamist ei õnnestunud kinnitada.",
+    "retry": "Proovi uuesti"
+  },
   "sync": {
+    "verificationRequired": "Kataloogi juurdepääs tuleb uuesti kinnitada.",
     "running": "Sünkroonimine AD-ga…",
     "progress": "Hangitud kirjeid: {{count}}",
     "firstRun": "Active Directory esimene sünkroonimine",

@@ -100,7 +100,14 @@
     "open": "Otvori kontakte",
     "quit": "Izlaz"
   },
+  "annotations": {
+    "legacyNotice": "Prethodni favoriti i lokalno unesena polja sačuvani su šifrirani. Dodajte ih ponovno za trenutačni imenik.",
+    "unavailable": "Lokalni podaci kontakata nisu dostupni. Polja imenika ostaju dostupna.",
+    "saveFailed": "Nije moguće potvrditi spremanje lokalne promjene.",
+    "retry": "Pokušaj ponovno"
+  },
   "sync": {
+    "verificationRequired": "Pristup imeniku potrebno je ponovno potvrditi.",
     "running": "Sinkronizacija s AD-om…",
     "progress": "Dohvaćeni zapisi: {{count}}",
     "firstRun": "Prva sinkronizacija s Active Directoryjem",

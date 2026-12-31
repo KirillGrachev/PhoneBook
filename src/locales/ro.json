@@ -100,7 +100,14 @@
     "open": "Deschide contactele",
     "quit": "Ieșire"
   },
+  "annotations": {
+    "legacyNotice": "Contactele favorite anterioare și câmpurile introduse local sunt păstrate criptat. Adăugați-le din nou pentru directorul curent.",
+    "unavailable": "Datele locale de contact nu sunt disponibile. Câmpurile din director rămân disponibile.",
+    "saveFailed": "Salvarea modificării locale nu a putut fi confirmată.",
+    "retry": "Încearcă din nou"
+  },
   "sync": {
+    "verificationRequired": "Accesul la director trebuie verificat din nou.",
     "running": "Sincronizare cu AD…",
     "progress": "Înregistrări preluate: {{count}}",
     "firstRun": "Prima sincronizare cu Active Directory",

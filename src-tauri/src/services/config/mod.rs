@@ -8,10 +8,13 @@
 //!   (Windows Credential Manager / macOS Keychain / Secret Service),
 //!   while the configuration carries only the `hasPassword` flag.
 //! * When an organization is deleted, its secret is guaranteed to be removed from the keyring.
+pub(crate) mod annotations;
 pub(crate) mod crypto;
 mod embedded;
+pub(crate) mod evidence;
 mod exchange_contract;
 mod model;
+mod ownership;
 pub(crate) mod share;
 pub(crate) mod store;
 mod validate;

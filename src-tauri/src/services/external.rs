@@ -23,9 +23,11 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::error::AppError;
+use crate::services::config::{AppConfig, ConfigStore};
 use crate::services::db::{AdDuplicateRecord, Db, UserRecord};
 use crate::services::tokens;
 
@@ -44,11 +46,8 @@ pub use phonebook_xml::{ParsedPhonebook, PhonebookUnit};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "state")]
 pub enum ExternalRefresh {
-    /// The option is off or the path is unset: the external source cache is cleared.
+    /// The option is off or the path is unset: the encrypted cache is hidden.
     Disabled,
-    /// The option is enabled but there are no records left: the cache is cleared; `cleared` - how many
-    /// rows removed from the results.
-    Cleared { cleared: usize },
     /// Files loaded: `sources` — one entry per imported file, `count` — total records.
     Loaded {
         sources: Vec<ExternalSource>,
@@ -57,6 +56,8 @@ pub enum ExternalRefresh {
     /// A source file disappeared or cannot be read; the previously cached
     /// external entries are kept and `count` reports how many are still usable.
     Cached { count: usize },
+    /// Prior XML cannot be safely reused after a scope or ownership change.
+    VerificationRequired,
 }
 
 /// One imported external phone book source.
@@ -147,38 +148,118 @@ fn unit_guid(unit: &PhonebookUnit, organization: &str) -> String {
 /// Keeps the already-cached external entries when a source file disappears.
 /// The database cache is encrypted like the rest of the directory; no
 /// plaintext XML copy is written next to the source.
-fn cached_fallback(db: &Db, path: &str, reason: String) -> Result<ExternalRefresh, AppError> {
+fn cached_fallback(db: &Db) -> Result<ExternalRefresh, AppError> {
+    if db.external_cache_pending()? {
+        return Ok(ExternalRefresh::VerificationRequired);
+    }
     let count = db.external_count()?;
     if count == 0 {
-        return Err(AppError::ExternalFile(format!(
-            "не удалось прочитать файл {path}: {reason}"
-        )));
+        return Err(AppError::ExternalFile(
+            "External phonebook unavailable".into(),
+        ));
     }
-    warn!(
-        path,
-        count, reason, "внешний файл недоступен — использую сохранённый кэш"
-    );
+    warn!("External phonebook unavailable; using verified cache");
     Ok(ExternalRefresh::Cached { count })
 }
 
 /// Read at most `MAX_FILE_BYTES + 1` bytes from the file.
 /// Returns an error if the file exceeds the limit without loading it all.
-fn read_file_bounded(path: &str) -> Result<String, AppError> {
-    let file = std::fs::File::open(path)
-        .map_err(|error| AppError::ExternalFile(format!("не удалось открыть файл: {error}")))?;
-    let mut buffer = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut buffer)
-        .map_err(|error| AppError::ExternalFile(format!("не удалось прочитать файл: {error}")))?;
-    if buffer.len() as u64 > MAX_FILE_BYTES {
-        return Err(AppError::ExternalFile(format!(
-            "файл {} слишком большой для телефонной книги",
-            path
-        )));
+/// The opened handle, not a separately resolved path, is the source proof.
+/// Unavailable canonical evidence still permits a complete process-only
+/// external import. No path or handle identity is exposed to IPC or logs.
+#[cfg(windows)]
+fn opened_origin(file: &fs::File, _path: &str) -> Option<Vec<u8>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS,
+            VOLUME_NAME_DOS,
+        },
+    };
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: File owns the open handle and buffer is writable for the call.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            HANDLE(file.as_raw_handle()),
+            &mut buffer,
+            GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+        )
+    } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
     }
-    String::from_utf8(buffer).map_err(|error| {
-        AppError::ExternalFile(format!("не удалось прочитать файл как UTF-8: {error}"))
-    })
+    Some(
+        buffer[..length]
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect(),
+    )
+}
+
+#[cfg(unix)]
+fn opened_origin(file: &fs::File, path: &str) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let canonical = fs::canonicalize(path).ok()?;
+    let actual = file.metadata().ok()?;
+    let candidate = fs::metadata(&canonical).ok()?;
+    if actual.dev() != candidate.dev() || actual.ino() != candidate.ino() {
+        return None;
+    }
+    Some(canonical.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn opened_origin(_file: &fs::File, _path: &str) -> Option<Vec<u8>> {
+    None
+}
+
+fn origin_scope(
+    configured: &str,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+) -> Option<[u8; 32]> {
+    let before = before?;
+    if after.as_deref() != Some(before.as_slice()) || before.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"phonebook/external-annotation-origin/v1\0");
+    for value in [configured.as_bytes(), before.as_slice()] {
+        hash.update((value.len() as u64).to_le_bytes());
+        hash.update(value);
+    }
+    Some(hash.finalize().into())
+}
+
+fn read_file_bounded(path: &str) -> Result<(String, Option<[u8; 32]>), AppError> {
+    let mut file = fs::File::open(path)
+        .map_err(|_| AppError::ExternalFile("External phonebook unavailable".into()))?;
+    if !file
+        .metadata()
+        .map_err(|_| AppError::ExternalFile("External phonebook unavailable".into()))?
+        .is_file()
+    {
+        return Err(AppError::ExternalFile(
+            "External phonebook is not a regular file".into(),
+        ));
+    }
+    let before = opened_origin(&file, path);
+    let mut buffer = Vec::new();
+    (&mut file)
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|_| AppError::ExternalFile("External phonebook read failed".into()))?;
+    if buffer.len() as u64 > MAX_FILE_BYTES {
+        return Err(AppError::ExternalFile(
+            "External phonebook exceeds file size limit".into(),
+        ));
+    }
+    let scope = origin_scope(path, before, opened_origin(&file, path));
+    let content = String::from_utf8(buffer)
+        .map_err(|_| AppError::ExternalFile("External phonebook is not UTF-8".into()))?;
+    Ok((content, scope))
 }
 
 /// Build a HashMap of normalized AD display names for O(1) duplicate lookup.
@@ -228,12 +309,49 @@ fn is_ad_duplicate_with_map(
 /// Each file becomes a separate lookup source. All files
 /// checked before writing to the DB: a broken file does not leave a partially updated
 /// cache. If the source file disappeared, the previously encrypted cache is kept.
+pub(crate) fn refresh_current(
+    db: &Db,
+    dir: &Path,
+    config: &AppConfig,
+) -> Result<ExternalRefresh, AppError> {
+    refresh_impl(
+        db,
+        config.external_phonebook_enabled,
+        &config.external_phonebook_paths,
+        config.external_hide_ad_duplicates,
+        Some((dir, config)),
+    )
+}
+
+#[cfg(test)]
 pub fn refresh(
     db: &Db,
     enabled: bool,
     paths: &[String],
     hide_ad_duplicates: bool,
 ) -> Result<ExternalRefresh, AppError> {
+    refresh_impl(db, enabled, paths, hide_ad_duplicates, None)
+}
+
+fn commit_current<T>(
+    guard: Option<(&Path, &AppConfig)>,
+    commit: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    match guard {
+        Some((dir, config)) => ConfigStore::with_current_external_config(dir, config, commit),
+        None => commit(), // isolated synthetic fixture path only
+    }
+}
+
+fn refresh_impl(
+    db: &Db,
+    enabled: bool,
+    paths: &[String],
+    hide_ad_duplicates: bool,
+    guard: Option<(&Path, &AppConfig)>,
+) -> Result<ExternalRefresh, AppError> {
+    let snapshot = db.external_snapshot()?;
+    let config_digest = guard.map(|(_, config)| ConfigStore::external_config_digest(config));
     // Deduplicate configured paths after trimming, preserving original order and source labels.
     let mut seen_paths = HashSet::new();
     let paths: Vec<&str> = paths
@@ -243,16 +361,27 @@ pub fn refresh(
         .filter(|path| seen_paths.insert(path.to_string()))
         .collect();
     if !enabled || paths.is_empty() {
-        let cleared = db.clear_external_users()?;
-        return Ok(if cleared > 0 {
-            ExternalRefresh::Cleared { cleared }
-        } else {
-            ExternalRefresh::Disabled
+        // Disable is a visibility change, not authorization to erase a cache.
+        // Keep the encrypted prior batch, but its retired scope cannot be reused.
+        return commit_current(guard, || {
+            db.check_external_snapshot(snapshot)?;
+            db.hide_external_cache()?;
+            Ok(ExternalRefresh::Disabled)
         });
     }
 
     let mut loaded: Vec<(String, Vec<UserRecord>)> = Vec::new();
+    let mut origins = Vec::new();
     let mut used_names = HashSet::new();
+    let reserved: HashSet<String> = guard
+        .map(|(_, config)| {
+            config
+                .ldap_configs
+                .iter()
+                .map(|org| org.organization.to_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
     let ad_contacts = if hide_ad_duplicates {
         db.ad_duplicates()?
     } else {
@@ -263,20 +392,29 @@ pub fn refresh(
     for path in paths {
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) => {
-                return cached_fallback(db, path, format!("не удалось открыть файл: {error}"));
+            Err(_) => {
+                return commit_current(guard, || {
+                    db.check_external_snapshot(snapshot)?;
+                    let result = cached_fallback(db)?;
+                    db.check_external_snapshot(snapshot)?;
+                    Ok(result)
+                });
             }
         };
         if metadata.len() > MAX_FILE_BYTES {
-            return Err(AppError::ExternalFile(format!(
-                "файл {path} слишком большой для телефонной книги: {} байт",
-                metadata.len()
-            )));
+            return Err(AppError::ExternalFile(
+                "External phonebook exceeds file size limit".into(),
+            ));
         }
-        let content = match read_file_bounded(path) {
+        let (content, origin) = match read_file_bounded(path) {
             Ok(content) => content,
-            Err(error) => {
-                return cached_fallback(db, path, format!("{error}"));
+            Err(_) => {
+                return commit_current(guard, || {
+                    db.check_external_snapshot(snapshot)?;
+                    let result = cached_fallback(db)?;
+                    db.check_external_snapshot(snapshot)?;
+                    Ok(result)
+                });
             }
         };
         let parsed = parse_phonebook_xml(&content)?;
@@ -290,13 +428,18 @@ pub fn refresh(
         let mut organization = parsed.title.clone().unwrap_or(fallback);
 
         // Collision with an AD source: the caches must not be mixed.
-        if db.source_kind(&organization)?.as_deref() == Some("ad") {
+        if reserved.contains(&organization.to_lowercase())
+            || db.source_kind(&organization)?.as_deref() == Some("ad")
+        {
             organization = format!("{organization} {COLLISION_SUFFIX}");
         }
         // Duplicate titles among the selected files: keep every source distinct.
         let base = organization.clone();
         let mut suffix = 2;
-        while used_names.contains(&organization.to_lowercase()) {
+        while used_names.contains(&organization.to_lowercase())
+            || reserved.contains(&organization.to_lowercase())
+            || db.source_kind(&organization)?.as_deref() == Some("ad")
+        {
             organization = format!("{base} ({suffix})");
             suffix += 1;
         }
@@ -311,10 +454,20 @@ pub fn refresh(
         } else {
             records
         };
+        origins.push(origin);
         loaded.push((organization, records));
     }
 
-    let count = db.replace_external_sources(&loaded)?;
+    let (count, epoch) = commit_current(guard, || {
+        db.replace_external_sources_with_provenance(
+            &loaded,
+            snapshot,
+            hide_ad_duplicates,
+            config_digest.as_ref(),
+            Some(&origins),
+        )
+    })?;
+    db.check_visibility_epoch(epoch)?;
     let sources = loaded
         .iter()
         .map(|(organization, records)| ExternalSource {
@@ -382,6 +535,47 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn exact_origin_scope_requires_same_opened_handle_path_and_configured_path() {
+        let path = Some(b"synthetic opened path".to_vec());
+        let a = origin_scope("synthetic configured A", path.clone(), path.clone()).unwrap();
+        let same = origin_scope("synthetic configured A", path.clone(), path.clone()).unwrap();
+        let other = origin_scope("synthetic configured B", path.clone(), path.clone()).unwrap();
+        assert_eq!(a, same);
+        assert_ne!(a, other);
+        assert!(origin_scope(
+            "synthetic configured A",
+            path.clone(),
+            Some(b"other opened path".to_vec())
+        )
+        .is_none());
+        assert!(origin_scope("synthetic configured A", None, path.clone()).is_none());
+        assert!(origin_scope("synthetic configured A", path, None).is_none());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn synthetic_local_file_uses_its_opened_handle_origin() {
+        let mut random = [0; 16];
+        getrandom::getrandom(&mut random).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "phonebook-origin-{:032x}.xml",
+            u128::from_le_bytes(random)
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        use std::io::Write;
+        let mut file = options.open(&path).unwrap();
+        file.write_all(b"<IPPhoneBook/>").unwrap();
+        drop(file);
+        let path_text = path.to_str().unwrap();
+        let (content, proof) = read_file_bounded(path_text).unwrap();
+        assert_eq!(content, "<IPPhoneBook/>");
+        assert!(proof.is_some());
+        assert_eq!(proof, read_file_bounded(path_text).unwrap().1);
+        fs::remove_file(path).unwrap();
+    }
 
     proptest! {
         #[test]
@@ -738,5 +932,43 @@ mod tests {
         assert_eq!(count, 4);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod ownership_external_tests {
+    use super::*;
+    use crate::services::db::DisplayOwner;
+    use crate::services::directory_cursor::DirectoryCommit;
+    #[test]
+    fn missing_xml_reports_verification_without_old_filtered_count() {
+        let db = Db::open_in_memory().unwrap();
+        let owner = DisplayOwner {
+            token: [9; 16],
+            durable: true,
+        };
+        let full = DirectoryCommit::plan([1; 16], None, None, true);
+        db.apply_owned_directory_selection_deferred("AD", &[], &full, owner)
+            .unwrap();
+        // Empty XML source is still a successfully selected source and its
+        // basis must not be interpreted as a verified empty after revocation.
+        db.replace_external_sources_checked(
+            &[("XML".into(), Vec::new())],
+            db.external_snapshot().unwrap(),
+            true,
+            Some(&[5; 32]),
+        )
+        .unwrap();
+        db.hide_directory_source("AD").unwrap();
+        let missing = std::env::temp_dir().join(format!(
+            "phonebook-ownership-missing-{}-{}.xml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let result = refresh(&db, true, &[missing.to_string_lossy().into_owned()], true).unwrap();
+        assert_eq!(result, ExternalRefresh::VerificationRequired);
     }
 }

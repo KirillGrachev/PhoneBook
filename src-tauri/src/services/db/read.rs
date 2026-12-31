@@ -7,7 +7,7 @@ use rusqlite::{params_from_iter, Connection, OptionalExtension, Row, ToSql};
 use crate::error::AppError;
 
 use super::model::{AdDuplicateRecord, Employee, SearchPage, SearchParams};
-use super::schema::{EMPLOYEE_COLUMNS, LOOKUP_JOINS};
+use super::schema::{EMPLOYEE_COLUMNS, LOOKUP_JOINS, VISIBLE_COMPANY_NAME};
 use super::{Db, MAX_CACHED_SAVED_IDS, MAX_SAVED_SELECTION_BYTES, PHOTO_MAX_BYTES};
 
 /// Dynamic SQL parameter value.
@@ -31,6 +31,13 @@ impl ToSql for SqlValue {
 }
 impl Db {
     pub fn search(&self, search: SearchParams) -> Result<SearchPage, AppError> {
+        let epoch = self.visibility_epoch()?;
+        let page = self.search_visible(search)?;
+        self.check_visibility_epoch(epoch)?;
+        Ok(page)
+    }
+
+    fn search_visible(&self, search: SearchParams) -> Result<SearchPage, AppError> {
         if let Some(ids) = search.ids.as_deref() {
             let json = encode_saved_ids(ids)?;
             return self.search_saved(&search, &json, ids.len());
@@ -317,7 +324,7 @@ impl Db {
     fn resolve_org_key(conn: &Connection, name: &str) -> Result<Option<String>, AppError> {
         let key = crate::services::tokens::company_key(name);
         let exact: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM orgs WHERE name_key = ?1",
+            "SELECT COUNT(*) FROM visible_orgs_v3 WHERE name_key = ?1",
             [&key],
             |row| row.get(0),
         )?;
@@ -325,7 +332,7 @@ impl Db {
             return Ok(Some(key));
         }
         let mut stmt = conn.prepare(
-            "SELECT name_key FROM orgs \
+            "SELECT name_key FROM visible_orgs_v3 \
              WHERE instr(name_key, ?1) > 0 OR instr(?1, name_key) > 0",
         )?;
         let candidates: Vec<String> = stmt
@@ -346,7 +353,7 @@ impl Db {
     ) -> Result<u64, AppError> {
         let mut sql = format!(
             "SELECT COUNT(*) FROM users_fts \
-             JOIN users ON users.object_guid = users_fts.object_guid \
+             JOIN visible_users_v2 AS users ON users.object_guid = users_fts.object_guid \
              {LOOKUP_JOINS} WHERE users_fts MATCH ?"
         );
         let mut args: Vec<SqlValue> = vec![SqlValue::Text(match_expr.to_string())];
@@ -379,7 +386,9 @@ impl Db {
         conditions: &str,
         args: &[SqlValue],
     ) -> Result<u64, AppError> {
-        let sql = format!("SELECT COUNT(*) FROM users {LOOKUP_JOINS} WHERE {conditions}");
+        let sql = format!(
+            "SELECT COUNT(*) FROM visible_users_v2 AS users {LOOKUP_JOINS} WHERE {conditions}"
+        );
         Ok(query_scalar(conn, &sql, args)? as u64)
     }
 
@@ -395,10 +404,13 @@ impl Db {
             && search.ids.is_none()
             && !search.hide_empty;
         if unfiltered {
-            return Ok(query_scalar(conn, "SELECT COUNT(*) FROM users", &[])? as u64);
+            return Ok(
+                query_scalar(conn, "SELECT COUNT(*) FROM visible_users_v2 AS users", &[])? as u64,
+            );
         }
 
-        let mut sql = format!("SELECT COUNT(*) FROM users {LOOKUP_JOINS} WHERE 1=1");
+        let mut sql =
+            format!("SELECT COUNT(*) FROM visible_users_v2 AS users {LOOKUP_JOINS} WHERE 1=1");
         let mut args: Vec<SqlValue> = Vec::new();
         push_filters(&mut sql, &mut args, search);
         push_empty_filter(&mut sql, search);
@@ -414,7 +426,7 @@ impl Db {
     ) -> Result<Vec<Employee>, AppError> {
         let mut sql = format!(
             "SELECT {EMPLOYEE_COLUMNS} FROM users_fts \
-             JOIN users ON users.object_guid = users_fts.object_guid \
+             JOIN visible_users_v2 AS users ON users.object_guid = users_fts.object_guid \
              {LOOKUP_JOINS} WHERE users_fts MATCH ?"
         );
         let mut args: Vec<SqlValue> = vec![SqlValue::Text(match_expr.to_string())];
@@ -469,7 +481,7 @@ impl Db {
                 "users.display_name",
                 "users.email",
                 "departments.name",
-                "orgs.name",
+                VISIBLE_COMPANY_NAME,
                 "users.title",
                 "locations.name",
                 "users.sam_account_name",
@@ -505,7 +517,7 @@ impl Db {
         offset: i64,
     ) -> Result<Vec<Employee>, AppError> {
         let mut sql =
-            format!("SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE {conditions}");
+            format!("SELECT {EMPLOYEE_COLUMNS} FROM visible_users_v2 AS users {LOOKUP_JOINS} WHERE {conditions}");
         sql.push_str(ORDER_NAMES);
         sql.push_str(" LIMIT ? OFFSET ?");
         let mut args = args.to_vec();
@@ -520,7 +532,9 @@ impl Db {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Employee>, AppError> {
-        let mut sql = format!("SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE 1=1");
+        let mut sql = format!(
+            "SELECT {EMPLOYEE_COLUMNS} FROM visible_users_v2 AS users {LOOKUP_JOINS} WHERE 1=1"
+        );
         let mut args: Vec<SqlValue> = Vec::new();
         push_filters(&mut sql, &mut args, search);
         push_empty_filter(&mut sql, search);
@@ -555,14 +569,14 @@ impl Db {
         let tx = conn.unchecked_transaction()?;
         let total = query_scalar(
             &tx,
-            &format!("SELECT COUNT(*) FROM users WHERE {conditions}"),
+            &format!("SELECT COUNT(*) FROM visible_users_v2 AS users WHERE {conditions}"),
             &args,
         )? as u64;
         let items = if offset >= total as i64 {
             Vec::new()
         } else {
             let mut sql =
-                format!("SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE {conditions}");
+                format!("SELECT {EMPLOYEE_COLUMNS} FROM visible_users_v2 AS users {LOOKUP_JOINS} WHERE {conditions}");
             sql.push_str(ORDER_SAVED_NAMES);
             sql.push_str(" LIMIT ? OFFSET ?");
             args.push(SqlValue::Int(limit));
@@ -579,10 +593,17 @@ impl Db {
 
     /// Employee card by GUID - a point selection for the contact card.
     pub fn get_by_id(&self, id: &str) -> Result<Employee, AppError> {
+        let epoch = self.visibility_epoch()?;
+        let result = self.get_by_id_visible(id)?;
+        self.check_visibility_epoch(epoch)?;
+        Ok(result)
+    }
+
+    fn get_by_id_visible(&self, id: &str) -> Result<Employee, AppError> {
         let conn = self.lock();
         conn.query_row(
             &format!(
-                "SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE users.object_guid = ?1"
+                "SELECT {EMPLOYEE_COLUMNS} FROM visible_users_v2 AS users {LOOKUP_JOINS} WHERE users.object_guid = ?1"
             ),
             [id],
             row_to_employee,
@@ -600,9 +621,16 @@ impl Db {
     /// The read is bounded in SQL (`substr`): an oversized blob is rejected by
     /// length without ever being fully allocated in Rust.
     pub fn get_photo(&self, id: &str) -> Result<Option<Vec<u8>>, AppError> {
+        let epoch = self.visibility_epoch()?;
+        let result = self.get_photo_visible(id)?;
+        self.check_visibility_epoch(epoch)?;
+        Ok(result)
+    }
+
+    fn get_photo_visible(&self, id: &str) -> Result<Option<Vec<u8>>, AppError> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT substr(photo, 1, ?2) FROM users WHERE object_guid = ?1",
+            "SELECT substr(photo, 1, ?2) FROM visible_users_v2 AS users WHERE object_guid = ?1",
             rusqlite::params![id, (PHOTO_MAX_BYTES + 1) as i64],
             |row| row.get::<_, Option<Vec<u8>>>(0),
         )
@@ -625,11 +653,18 @@ impl Db {
     }
 
     pub fn list_organizations(&self) -> Result<Vec<String>, AppError> {
+        let epoch = self.visibility_epoch()?;
+        let result = self.list_organizations_visible()?;
+        self.check_visibility_epoch(epoch)?;
+        Ok(result)
+    }
+
+    fn list_organizations_visible(&self) -> Result<Vec<String>, AppError> {
         let conn = self.lock();
         // Deduplication of spelling variants ("KMAruda", "KMARUDA", extra
         // whitespace) is guaranteed by the UNIQUE key of the `orgs` lookup - the query
         // simply returns the display names.
-        let mut stmt = conn.prepare("SELECT name FROM orgs")?;
+        let mut stmt = conn.prepare("SELECT name FROM visible_orgs_v3")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut orgs: Vec<String> = rows.filter_map(Result::ok).collect();
         orgs.sort_by(|a, b| {
@@ -641,24 +676,38 @@ impl Db {
     }
 
     pub fn count(&self) -> Result<u64, AppError> {
+        let epoch = self.visibility_epoch()?;
+        let result = self.count_visible()?;
+        self.check_visibility_epoch(epoch)?;
+        Ok(result)
+    }
+
+    fn count_visible(&self) -> Result<u64, AppError> {
         let conn = self.lock();
-        Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get::<_, i64>(0))? as u64)
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM visible_users_v2 AS users",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as u64)
     }
 
     /// AD contacts for cutting off external phone book duplicates: full name and
     /// contacts/attributes that can prove the record already exists in AD.
     pub fn ad_duplicates(&self) -> Result<Vec<AdDuplicateRecord>, AppError> {
+        let epoch = self.visibility_epoch()?;
+        let result = self.ad_duplicates_visible()?;
+        self.check_visibility_epoch(epoch)?;
+        Ok(result)
+    }
+
+    fn ad_duplicates_visible(&self) -> Result<Vec<AdDuplicateRecord>, AppError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT users.display_name, users.title, departments.name, orgs.name, locations.name,
+        let mut stmt = conn.prepare(&format!(
+            "SELECT users.display_name, users.title, departments.name, {VISIBLE_COMPANY_NAME}, locations.name,
                     users.email, users.ip_phone, users.phone_external, users.phone_mobile
-             FROM users
-             JOIN sources ON sources.id = users.source_id
-             LEFT JOIN departments ON departments.id = users.department_id
-             LEFT JOIN orgs ON orgs.id = users.org_id
-             LEFT JOIN locations ON locations.id = users.location_id
-             WHERE sources.kind = 'ad'",
-        )?;
+             FROM visible_users_v2 AS users {LOOKUP_JOINS}
+             WHERE sources.kind = 'ad'"
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok(AdDuplicateRecord {
                 display_name: row.get(0)?,
@@ -683,7 +732,7 @@ impl Db {
     pub fn external_count(&self) -> Result<usize, AppError> {
         let conn = self.lock();
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM users
+            "SELECT COUNT(*) FROM visible_users_v2 AS users
              JOIN sources ON sources.id = users.source_id
              WHERE sources.kind = 'external'",
             [],
@@ -910,6 +959,17 @@ mod saved_query_measurements {
                 ids.push(id);
             }
         }
+        tx.execute(
+            "INSERT INTO sync_meta(source_id,last_count) VALUES(1,5002)",
+            [],
+        )
+        .unwrap();
+        super::super::ownership::persist_visible_owner(
+            &tx,
+            1,
+            super::super::ownership::FIXTURE_OWNER,
+        )
+        .unwrap();
         tx.commit().unwrap();
         ids.extend(["g0001".into(), "absent".into()]);
         // Previous implementation, retained only to compare allocation and timing
@@ -918,7 +978,7 @@ mod saved_query_measurements {
             let mut result = Vec::with_capacity(ids.len());
             for chunk in ids.chunks(400) {
                 let placeholders = vec!["?"; chunk.len()].join(",");
-                let sql = format!("SELECT {EMPLOYEE_COLUMNS} FROM users {LOOKUP_JOINS} WHERE users.object_guid IN ({placeholders}) ORDER BY users.sort_key");
+                let sql = format!("SELECT {EMPLOYEE_COLUMNS} FROM visible_users_v2 AS users {LOOKUP_JOINS} WHERE users.object_guid IN ({placeholders}) ORDER BY users.sort_key");
                 let args: Vec<SqlValue> =
                     chunk.iter().map(|id| SqlValue::Text(id.clone())).collect();
                 result.extend(query(&conn, &sql, &args).unwrap());

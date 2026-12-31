@@ -100,7 +100,14 @@
     "open": "Aragatnaşyklary aç",
     "quit": "Çyk"
   },
+  "annotations": {
+    "legacyNotice": "Öňki saýlananlar we ýerli girizilen meýdanlar şifrlenen görnüşde saklanýar. Olary häzirki maglumatlar sanawyna gaýtadan goşuň.",
+    "unavailable": "Ýerli habarlaşma maglumatlary elýeterli däl. Sanawyň meýdanlary elýeterli.",
+    "saveFailed": "Ýerli üýtgetmäniň saklanandygy tassyklanmady.",
+    "retry": "Gaýtadan synanyş"
+  },
   "sync": {
+    "verificationRequired": "Maglumatlar sanawyna giriş gaýtadan tassyklanmalydyr.",
     "running": "AD bilen sinhronlaşdyrylýar…",
     "progress": "Alnan ýazgylar: {{count}}",
     "firstRun": "Active Directory bilen ilkinji sinhronlaşdyrma",

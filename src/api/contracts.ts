@@ -7,6 +7,9 @@
  */
 
 /** The appearance theme (the backend normalizes to one of three values). */
+import type { AnnotationFieldDto } from './contracts.generated';
+export type { AnnotationFieldDto } from './contracts.generated';
+
 export type ThemeName = 'light' | 'dark' | 'system';
 
 export type { LanguageCode } from '@/lib/languages';
@@ -153,8 +156,7 @@ export interface ExternalSourceDto {
 }
 
 export interface ExternalRefreshDto {
-  state: 'disabled' | 'cleared' | 'loaded' | 'cached';
-  cleared?: number;
+  state: 'disabled' | 'loaded' | 'cached' | 'verificationRequired';
   count?: number;
   sources?: ExternalSourceDto[];
 }
@@ -168,6 +170,7 @@ export type SyncEventState = 'started' | 'progress' | 'finished' | 'error' | 'ru
 /** An event of the `directory-sync` channel (serde tag = "state"). */
 export interface SyncEventDto {
   state: SyncEventState;
+  visibilityEpoch: string;
   organization?: string;
   fetched?: number;
   count?: number;
@@ -183,10 +186,31 @@ export interface OrgSyncStateDto {
   lastSyncAt: number | null;
   lastCount: number | null;
   lastError: string | null;
+  verificationRequired: boolean;
 }
 
+/** Local fields safely selected by the native current owner. */
+export interface ContactAnnotationDto {
+  favorite: boolean;
+  fields: Partial<Record<AnnotationFieldDto, string>>;
+}
+
+export interface VisibleFavoritesDto {
+  ids: string[];
+  legacyRetained: boolean;
+}
+
+export type AnnotationChangeDto =
+  { kind: 'favorite'; value: boolean } | { kind: 'field'; field: AnnotationFieldDto; value: string | null };
+
 /** Aggregate synchronization status: persistent meta + live phases. */
+export interface DirectoryVisibilityDto {
+  epoch: string;
+  available: boolean;
+}
+
 export interface SyncStatusDto {
+  visibilityEpoch: string;
   running: boolean;
   organizations: OrgSyncStateDto[];
 }

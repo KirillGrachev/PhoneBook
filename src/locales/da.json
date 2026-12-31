@@ -100,7 +100,14 @@
     "open": "Åbn kontakter",
     "quit": "Afslut"
   },
+  "annotations": {
+    "legacyNotice": "Tidligere favoritter og lokalt indtastede felter er bevaret krypteret. Tilføj dem igen til det aktuelle katalog.",
+    "unavailable": "Lokale kontaktdata er ikke tilgængelige. Katalogfelterne er stadig tilgængelige.",
+    "saveFailed": "Den lokale ændring kunne ikke bekræftes som gemt.",
+    "retry": "Prøv igen"
+  },
   "sync": {
+    "verificationRequired": "Adgangen til kataloget skal bekræftes igen.",
     "running": "Synkroniserer med AD…",
     "progress": "Hentede poster: {{count}}",
     "firstRun": "Første Active Directory-synkronisering",

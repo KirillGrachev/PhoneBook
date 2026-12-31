@@ -10,6 +10,9 @@ const PAIRS = [
   { ts: 'SearchPageDto', rust: 'SearchPage', file: 'src-tauri/src/services/db/model.rs' },
   { ts: 'SearchParamsDto', rust: 'SearchParams', file: 'src-tauri/src/services/db/model.rs' },
   { ts: 'OrgSyncStateDto', rust: 'OrgSyncState', file: 'src-tauri/src/services/sync.rs' },
+  { ts: 'ContactAnnotationDto', rust: 'ContactAnnotation', file: 'src-tauri/src/services/config/annotations.rs' },
+  { ts: 'VisibleFavoritesDto', rust: 'VisibleFavorites', file: 'src-tauri/src/services/config/annotations.rs' },
+  { ts: 'DirectoryVisibilityDto', rust: 'DirectoryVisibility', file: 'src-tauri/src/services/db/mod.rs' },
   { ts: 'SyncStatusDto', rust: 'SyncStatus', file: 'src-tauri/src/services/sync.rs' },
   { ts: 'VCardInputDto', rust: 'VCardInput', file: 'src-tauri/src/services/vcard.rs' },
 ];

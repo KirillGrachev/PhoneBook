@@ -103,17 +103,28 @@ fn check_limits(user_count: usize, photo_bytes: u64) -> Result<(), AppError> {
 pub(crate) struct DirectoryFetch {
     pub(crate) users: Vec<RawUser>,
     pub(crate) selection: DirectoryCommit,
+    pub(crate) display_principal: Option<[u8; 32]>,
+    pub(crate) durable_context: bool,
 }
 
-pub(crate) async fn fetch_users<F>(
+/// Revoke any previously visible data when an actual differing principal is
+/// observed. The caller implements this callback under config->DB lock and
+/// does not hold that lock across network I/O.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_users<F, P, PFut>(
     credentials: DirectoryCredentials<'_>,
     owner: [u8; 16],
     prior: Option<&DirectoryCursor>,
     force_full: bool,
+    expected_display_principal: Option<[u8; 32]>,
+    reusable_auth: bool,
+    mut observe_principal: P,
     mut progress: F,
 ) -> Result<DirectoryFetch, AppError>
 where
     F: FnMut(usize),
+    P: FnMut([u8; 32]) -> PFut,
+    PFut: std::future::Future<Output = Result<bool, AppError>>,
 {
     let base_dn = credentials.base_dn.trim();
     if base_dn.is_empty() {
@@ -135,12 +146,30 @@ where
     let result: Result<DirectoryFetch, AppError> = async {
         // Every connection attempt discovers the actual controller and its
         // pre-query watermark, including after failover or retry.
-        let before = if cursor::eligible_transport(&credentials, &session.url) {
-            cursor::probe(&mut session.ldap, timeout).await?
+        let verified_transport = cursor::verified_display_transport(&credentials, &session.url);
+        let durable_context = session.normal_auth_context && reusable_auth;
+        let reusable_cursor =
+            durable_context && cursor::eligible_transport(&credentials, &session.url);
+        let before = if verified_transport {
+            cursor::probe(&mut session.ldap, timeout, reusable_cursor).await?
         } else {
-            None
+            cursor::IdentityProbe::default()
         };
-        let selection = DirectoryCommit::plan(owner, prior, before.as_ref(), force_full);
+        // A retry after a preceding attempt revoked the owner must still
+        // take a full selection, even if its principal returns to A.
+        let reusable_display = match before.principal {
+            Some(principal) => observe_principal(principal).await?,
+            None => false,
+        };
+        let selection = DirectoryCommit::plan(
+            owner,
+            prior,
+            before.cursor.as_ref(),
+            force_full
+                || !durable_context
+                || !reusable_display
+                || display_requires_full(expected_display_principal, before.principal),
+        );
         let filter = user_filter_since(selection.since());
         let mut pages = paging::DirectoryPages::default();
         loop {
@@ -196,15 +225,26 @@ where
                     "LDAP directory selection completed"
                 );
                 let users = pages.into_users()?;
-                if selection.next.is_some() {
-                    let after = cursor::probe(&mut session.ldap, timeout).await?;
-                    if !selection.verified_after(after.as_ref()) {
-                        return Err(AppError::LdapProtocol(
-                            "LDAP directory identity changed during selection".into(),
-                        ));
-                    }
+                let after = if verified_transport {
+                    cursor::probe(&mut session.ldap, timeout, reusable_cursor).await?
+                } else {
+                    cursor::IdentityProbe::default()
+                };
+                if let Some(principal) = after.principal {
+                    observe_principal(principal).await?;
                 }
-                return Ok(DirectoryFetch { users, selection });
+                if selection.next.is_some() && !selection.verified_after(after.cursor.as_ref()) {
+                    return Err(AppError::LdapProtocol(
+                        "LDAP directory identity changed during selection".into(),
+                    ));
+                }
+                let display_principal = verified_display_after(before.principal, after.principal)?;
+                return Ok(DirectoryFetch {
+                    users,
+                    selection,
+                    display_principal,
+                    durable_context,
+                });
             }
         }
     }
@@ -214,6 +254,25 @@ where
     // session.drop stops the driver and closes the socket deterministically.
 
     result
+}
+
+fn display_requires_full(expected: Option<[u8; 32]>, actual: Option<[u8; 32]>) -> bool {
+    expected.is_none() || expected != actual
+}
+
+fn verified_display_after(
+    before: Option<[u8; 32]>,
+    after: Option<[u8; 32]>,
+) -> Result<Option<[u8; 32]>, AppError> {
+    match (before, after) {
+        (Some(expected), Some(actual)) if expected == actual => Ok(Some(expected)),
+        (Some(_), _) => Err(AppError::LdapProtocol(
+            "LDAP authenticated identity changed during selection".into(),
+        )),
+        // Auth unavailable before selection cannot establish durable display
+        // ownership, even if a principal becomes available afterwards.
+        (None, _) => Ok(None),
+    }
 }
 
 /// Connection diagnostics: bind, rootDSE, sample employee selection.
@@ -510,7 +569,16 @@ mod tests {
         let result = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime")
-            .block_on(fetch_users(credentials, [0; 16], None, true, |_| {}));
+            .block_on(fetch_users(
+                credentials,
+                [0; 16],
+                None,
+                true,
+                None,
+                false,
+                |_| async { Ok(false) },
+                |_| {},
+            ));
         assert!(matches!(result, Err(AppError::Validation(_))));
     }
 
@@ -538,5 +606,32 @@ mod tests {
             assert!(msg.contains("лимит"));
             assert!(msg.contains("фотографий"));
         }
+    }
+}
+
+#[cfg(test)]
+mod display_proof_tests {
+    use super::{display_requires_full, verified_display_after};
+
+    #[test]
+    fn only_exact_verified_principal_allows_existing_delta() {
+        let a = [1; 32];
+        let b = [2; 32];
+        assert!(!display_requires_full(Some(a), Some(a)));
+        assert!(display_requires_full(Some(a), Some(b)));
+        assert!(display_requires_full(Some(a), None));
+        assert!(display_requires_full(None, Some(a)));
+        assert!(display_requires_full(None, None));
+    }
+
+    #[test]
+    fn display_proof_requires_same_authenticated_principal_before_and_after() {
+        let a = [1; 32];
+        let b = [2; 32];
+        assert_eq!(verified_display_after(Some(a), Some(a)).unwrap(), Some(a));
+        assert!(verified_display_after(Some(a), Some(b)).is_err());
+        assert!(verified_display_after(Some(a), None).is_err());
+        assert_eq!(verified_display_after(None, Some(b)).unwrap(), None);
+        assert_eq!(verified_display_after(None, None).unwrap(), None);
     }
 }
