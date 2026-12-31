@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Toaster } from 'sonner';
+import { toast, Toaster } from 'sonner';
 import { useTranslation } from 'react-i18next';
 import { Loader2 } from '@/components/icons';
 
@@ -18,7 +18,7 @@ import { useContactCount } from '@/hooks/useDirectory';
 import { useDesktopEnvironment } from '@/hooks/useDesktopEnvironment';
 import { useSyncStatus } from '@/hooks/useSyncStatus';
 import { useThemeApplier } from '@/hooks/useThemeApplier';
-import i18n from '@/lib/i18n';
+import i18n, { changeUiLanguage } from '@/lib/i18n';
 import { flushConfigSave } from '@/store/configStorage';
 import { useAppStore } from '@/store/useAppStore';
 
@@ -37,11 +37,6 @@ export default function App() {
   const [showSplash, setShowSplash] = useState(true);
 
   useThemeApplier(theme);
-
-  // Document language for screen readers and hyphenation rules follows the UI.
-  useEffect(() => {
-    document.documentElement.lang = language || 'en';
-  }, [language]);
 
   // Window close: first we wait for the debounced config save,
   // otherwise the last toggled switch could be lost.
@@ -82,7 +77,12 @@ export default function App() {
   // UI language follows the saved setting (after hydration and on changes).
   useEffect(() => {
     if (isHydrated && language) {
-      void i18n.changeLanguage(language);
+      void changeUiLanguage(language).catch(() => {
+        if (useAppStore.getState().language === language) {
+          console.error('[i18n] failed to load bundled language');
+          toast.error(`${i18n.t('language')}: ${i18n.t('settings.loadError')}`, { id: 'language-load-error' });
+        }
+      });
     }
   }, [isHydrated, language]);
 

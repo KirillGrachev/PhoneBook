@@ -63,7 +63,7 @@ export const MainHeader = memo(function MainHeader({
 
   return (
     <header
-      aria-label="Application Navigation"
+      aria-label={t('appDesc')}
       className="shrink-0 bg-surface border-b border-border z-20 shadow-sm transition-colors duration-300 ease-in-out"
     >
       <div className="w-full flex flex-col md:flex-row items-center py-5 lg:py-6">

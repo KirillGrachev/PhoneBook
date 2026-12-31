@@ -8,6 +8,7 @@ import { syncApi } from '@/api/directory';
 import { onSyncEvent } from '@/api/events';
 import type { OrgSyncStateDto } from '@/api/contracts';
 import { personNameForLanguage } from '@/lib/transliteration';
+import { translateBackendError } from '@/lib/errors';
 import { useAppStore } from '@/store/useAppStore';
 import { useContactCount } from '@/hooks/useDirectory';
 
@@ -92,7 +93,13 @@ export function useSyncStatus(): SyncState {
           // A synchronization error is a toast at the bottom (a unified notification style),
           // organization details remain in the AD settings.
           toast.dismiss(SYNC_TOAST_ID);
-          toast.error(event.message || t('errorLoadContacts'), {
+          const text =
+            event.code === 'CONFIG_ERROR' && !event.organization
+              ? t('emptyState.desc')
+              : event.code
+                ? translateBackendError({ code: event.code }, t)
+                : t('errorLoadContacts');
+          toast.error(text, {
             id: 'sync-error-toast',
             duration: 8000,
           });

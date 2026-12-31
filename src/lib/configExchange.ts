@@ -11,6 +11,7 @@
  * for the browser demo mode (covered by unit tests).
  */
 import type { AppConfigDto, LanguageCode, LdapOrgConfigDto, OrgGroupDto, ThemeName } from '@/api/contracts';
+import { normalizeLanguage } from '@/lib/languages';
 
 /** The exchange file format marker (mirrors the backend `CONFIG_SHARE_FORMAT`). */
 export const CONFIG_FILE_FORMAT = 'kmaruda-phonebook/config';
@@ -56,7 +57,7 @@ export interface ConfigPatch {
 export function buildConfigPatch(config: AppConfigDto): ConfigPatch {
   return {
     theme: config.theme as ThemeName,
-    language: config.language as LanguageCode,
+    language: normalizeLanguage(config.language),
     globalMode: config.globalMode,
     testMode: config.testMode,
     animationsEnabled: config.animationsEnabled,
@@ -121,7 +122,6 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
   const str = (value: unknown, fallback: string): string => (typeof value === 'string' ? value : fallback);
   const theme = (value: unknown): ThemeName =>
     value === 'light' || value === 'dark' || value === 'system' ? value : 'system';
-  const language = (value: unknown): LanguageCode => (value === 'ru' ? 'ru' : 'en');
   const bool = (value: unknown, fallback: boolean): boolean => (typeof value === 'boolean' ? value : fallback);
   // Bounds mirror the backend clamps (sync 1..168 h, LDAP timeouts 1..300 s);
   // Number.isFinite also rejects NaN and Infinity (JSON 1e400).
@@ -169,7 +169,7 @@ function normalizeConfigDto(raw: Record<string, unknown>): AppConfigDto {
 
   return {
     theme: theme(raw.theme),
-    language: language(raw.language),
+    language: normalizeLanguage(raw.language),
     globalMode: bool(raw.globalMode, false),
     savedContactIds: strList(raw.savedContactIds),
     ldapConfigs,

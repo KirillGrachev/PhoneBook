@@ -9,7 +9,20 @@ const files = readdirSync(dir)
   .filter((name) => name.endsWith('.js'))
   .map((name) => ({ name, size: statSync(join(dir, name)).size }));
 
-const total = files.reduce((sum, file) => sum + file.size, 0);
+// Separate lazy dictionary data from application code; both budgets are enforced.
+const localeFiles = files.filter(({ name }) => /^locale-[a-z]{2}-[a-zA-Z0-9_-]+\.js$/.test(name));
+const codeFiles = files.filter((file) => !localeFiles.includes(file));
+const total = codeFiles.reduce((sum, file) => sum + file.size, 0);
+const localeBytes = localeFiles.reduce((sum, file) => sum + file.size, 0);
+const maxLocaleBytes = 64 * 1024;
+if (
+  localeFiles.length !== 33 ||
+  localeBytes > 33 * maxLocaleBytes ||
+  localeFiles.some((file) => file.size > maxLocaleBytes)
+) {
+  console.error(`locale bundle budget/coverage failed: ${localeFiles.length} chunks, ${localeBytes} bytes`);
+  process.exit(1);
+}
 const largest = files.sort((a, b) => b.size - a.size).slice(0, 5);
 console.log(
   `bundle: ${files.length} JS chunks, ${(total / 1024).toFixed(1)} KiB total; largest: ${largest

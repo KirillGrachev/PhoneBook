@@ -5,9 +5,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 import App from '@/App';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
-import { ApiError } from '@/api/backend';
-import i18n from '@/lib/i18n';
+import { ApiError, isTauri } from '@/api/backend';
+import i18n, { changeUiLanguage } from '@/lib/i18n';
+import { toast } from 'sonner';
 import { flushConfigSave, preloadLanguage } from '@/store/configStorage';
+import { APP_STORAGE_NAME } from '@/store/useAppStore';
+import { normalizeLanguage } from '@/lib/languages';
 
 import '@/index.css';
 
@@ -42,9 +45,27 @@ const queryClient = new QueryClient({
 async function bootstrap(): Promise<void> {
   // The window is hidden until React renders, so load the saved language
   // before the splash screen to avoid showing the default language first.
-  const savedLanguage = await preloadLanguage();
+  let savedLanguage: string | null = null;
+  if (isTauri()) {
+    savedLanguage = await preloadLanguage();
+  } else {
+    try {
+      const saved = JSON.parse(localStorage.getItem(APP_STORAGE_NAME) ?? 'null') as {
+        state?: { language?: unknown };
+      } | null;
+      if (saved?.state) savedLanguage = normalizeLanguage(saved.state.language);
+    } catch {
+      /* An unreadable demo preference must not prevent startup. */
+    }
+  }
   if (savedLanguage) {
-    await i18n.changeLanguage(savedLanguage);
+    try {
+      await changeUiLanguage(savedLanguage);
+    } catch {
+      // A damaged bundle must not prevent startup or erase the saved preference.
+      console.error('[i18n] failed to preload bundled language');
+      toast.error(`${i18n.t('language')}: ${i18n.t('settings.loadError')}`, { id: 'language-load-error' });
+    }
   }
 
   const rootElement = document.getElementById('root');

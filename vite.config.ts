@@ -45,6 +45,8 @@ export default defineConfig({
       output: {
         // Vite 8 (rolldown) supports manualChunks only as a function.
         manualChunks(id: string) {
+          const locale = id.match(/[\\/]src[\\/]locales[\\/]([a-z]{2})\.json$/);
+          if (locale && locale[1] !== 'en' && locale[1] !== 'ru') return `locale-${locale[1]}`;
           if (!id.includes('node_modules')) {
             return undefined;
           }
