@@ -919,37 +919,167 @@ fn lookups_store_repeated_values_once() {
 }
 
 #[test]
-fn unchanged_usn_skips_index_rewrite_but_changed_usn_updates() {
-    let db = sample_db();
-    // Same uSNChanged: the record is considered unchanged, even if the test
-    // object changed a field (impossible in AD without uSNChanged increasing).
-    let mut same = record("g1", "КМАруда", "Иванов Иван Иванович", "IT отдел", "11");
-    same.display_name = "Подмена без uSNChanged".into();
-    db.replace_org_users("КМАруда", &[same]).expect("same usn");
-    let page = db
-        .search(SearchParams {
-            query: Some("Иванов".into()),
-            ..Default::default()
-        })
-        .expect("search");
-    assert_eq!(
-        page.items[0].display_name.as_deref(),
-        Some("Иванов Иван Иванович")
+fn full_refresh_replaces_equal_numeric_usn_from_another_controller() {
+    let db = Db::open_in_memory().expect("database");
+    let source = "Synthetic directory";
+    let mut before = record(
+        "same-guid",
+        "Fixture",
+        "Before Alpha",
+        "Old department",
+        "11",
     );
+    before.usn_changed = Some(417);
+    before.photo = Some(vec![1, 2, 3]);
+    before.email = Some("before@example.invalid".into());
+    db.replace_org_users(source, &[before])
+        .expect("first full sync");
+    db.replace_org_users(
+        "Other directory",
+        &[record(
+            "other-guid",
+            "Other",
+            "Other Contact",
+            "Other",
+            "22",
+        )],
+    )
+    .unwrap();
 
-    // A new uSNChanged — the record is reindexed.
-    let mut changed = record("g1", "КМАруда", "Иванов Иван Иванович", "IT отдел", "11");
-    changed.display_name = "Иванов Иван Обновлённый".into();
-    changed.usn_changed = Some(2);
-    db.replace_org_users("КМАруда", &[changed])
-        .expect("changed usn");
-    let page = db
-        .search(SearchParams {
-            query: Some("Обновлённый".into()),
+    // The new controller can have assigned the same number to a different
+    // version of this GUID. A full query must refresh every field and index.
+    let mut after = record("same-guid", "Fixture", "After Beta", "New department", "33");
+    after.usn_changed = Some(417);
+    after.photo = Some(vec![4, 5, 6]);
+    after.email = Some("after@example.invalid".into());
+    db.replace_org_users(source, std::slice::from_ref(&after))
+        .expect("second full sync");
+
+    let employee = db.get_by_id("same-guid").unwrap();
+    assert_eq!(employee.display_name.as_deref(), Some("After Beta"));
+    assert_eq!(employee.department.as_deref(), Some("New department"));
+    assert_eq!(employee.email.as_deref(), Some("after@example.invalid"));
+    assert_eq!(employee.ip_phone.as_deref(), Some("5633"));
+    assert_eq!(employee.usn_changed, Some(417));
+    assert_eq!(db.get_photo("same-guid").unwrap(), after.photo);
+    let search = |query: &str| {
+        db.search(SearchParams {
+            query: Some(query.into()),
             ..Default::default()
         })
-        .expect("search changed");
-    assert_eq!(page.items[0].object_guid, "g1");
+        .unwrap()
+    };
+    assert_eq!(search("Before Alpha").total, 0);
+    assert_eq!(search("5633").items[0].object_guid, "same-guid");
+    assert_eq!(search("After Beta").items[0].object_guid, "same-guid");
+    assert!(db.get_by_id("other-guid").is_ok());
+
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_unnecessary_fixture BEFORE INSERT ON users
+             WHEN NEW.object_guid = 'same-guid' BEGIN SELECT RAISE(ABORT, 'unchanged rewrite'); END;",
+        )
+        .unwrap();
+    }
+
+    // Repeating a stable full snapshot is semantically idempotent: no ghost
+    // indexes or duplicate contacts, with the same source count and cursor.
+    db.replace_org_users(source, std::slice::from_ref(&after))
+        .unwrap();
+    assert_eq!(search("After Beta").total, 1);
+    assert_eq!(search("Before Alpha").total, 0);
+    assert_eq!(table_count(&db, "users"), 2);
+    assert_eq!(table_count(&db, "users_fts"), 2);
+    assert_eq!(table_count(&db, "users_substr"), 2);
+    let meta = db
+        .sync_meta()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.organization == source)
+        .unwrap();
+    assert_eq!(meta.last_count, Some(1));
+    assert_eq!(meta.last_usn, Some(417));
+}
+
+#[test]
+fn delta_equal_usn_shortcut_and_changed_usn_update_are_preserved() {
+    let db = Db::open_in_memory().expect("database");
+    let source = "Synthetic directory";
+    db.replace_org_users(
+        source,
+        &[
+            record("same-guid", "Fixture", "Before Alpha", "IT", "11"),
+            record("unseen-guid", "Fixture", "Unseen Contact", "IT", "22"),
+        ],
+    )
+    .unwrap();
+    let same_usn = record("same-guid", "Fixture", "After Beta", "IT", "11");
+    db.merge_org_users(source, &[same_usn]).unwrap();
+    assert_eq!(
+        db.get_by_id("same-guid").unwrap().display_name.as_deref(),
+        Some("Before Alpha")
+    );
+    assert!(db.get_by_id("unseen-guid").is_ok());
+
+    let mut changed = record("same-guid", "Fixture", "After Beta", "IT", "33");
+    changed.usn_changed = Some(2);
+    db.merge_org_users(source, &[changed]).unwrap();
+    assert_eq!(
+        db.get_by_id("same-guid").unwrap().display_name.as_deref(),
+        Some("After Beta")
+    );
+    assert!(db.get_by_id("unseen-guid").is_ok());
+    let search = db
+        .search(SearchParams {
+            query: Some("After Beta".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(search.total, 1);
+    assert_eq!(search.items[0].object_guid, "same-guid");
+    let meta = db.sync_meta().unwrap().remove(0);
+    assert_eq!(meta.last_count, Some(2));
+    assert_eq!(meta.last_usn, Some(2));
+}
+
+#[test]
+fn failed_full_refresh_preserves_rows_indexes_and_cursor() {
+    let db = Db::open_in_memory().expect("database");
+    let source = "Synthetic directory";
+    let mut before = record("same-guid", "Fixture", "Before Alpha", "IT", "11");
+    before.usn_changed = Some(417);
+    db.replace_org_users(source, &[before]).unwrap();
+    {
+        let conn = db.conn_for_tests().lock().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_fixture BEFORE INSERT ON users
+            WHEN NEW.object_guid = 'bad-guid' BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END;",
+        )
+        .unwrap();
+    }
+    let mut changed = record("same-guid", "Fixture", "After Beta", "HR", "33");
+    changed.usn_changed = Some(417);
+    let mut bad = record("bad-guid", "Fixture", "Rejected Contact", "HR", "44");
+    bad.usn_changed = Some(900);
+    assert!(db.replace_org_users(source, &[changed, bad]).is_err());
+    assert_eq!(
+        db.get_by_id("same-guid").unwrap().display_name.as_deref(),
+        Some("Before Alpha")
+    );
+    assert!(db.get_by_id("bad-guid").is_err());
+    let search = |query: &str| {
+        db.search(SearchParams {
+            query: Some(query.into()),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    assert_eq!(search("Before Alpha").total, 1);
+    assert_eq!(search("After Beta").total, 0);
+    assert_eq!(table_count(&db, "users_fts"), 1);
+    assert_eq!(table_count(&db, "users_substr"), 1);
+    assert_eq!(db.sync_meta().unwrap()[0].last_usn, Some(417));
 }
 
 #[test]
@@ -2279,4 +2409,139 @@ fn get_photo_missing_or_null_returns_none() {
     let db = sample_db();
     assert!(db.get_photo("g1").expect("photo").is_none());
     assert!(db.get_photo("no-such-guid").expect("photo").is_none());
+}
+
+fn complete_full_fixture() -> UserRecord {
+    let mut row = record(
+        "exact-guid",
+        "  Fixture Company  ",
+        "Complete Contact",
+        "  IT  ",
+        "11",
+    );
+    row.first_name = Some("First".into());
+    row.last_name = Some("Last".into());
+    row.middle_name = Some("Middle".into());
+    row.office = Some("  101  ".into());
+    row.phone_mobile = Some("123456789".into());
+    row.manager = Some("Manager".into());
+    row.manager_guid = Some("manager-guid".into());
+    row.pager = Some("pager".into());
+    row.photo = Some(vec![1, 2, 3]);
+    row.tokens = "fixturetoken".into();
+    row
+}
+
+#[test]
+fn full_snapshot_skip_requires_every_persisted_field_and_index_value() {
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic directory";
+    db.replace_org_users(source, &[complete_full_fixture()])
+        .unwrap();
+    let mut conn = db.conn_for_tests().lock().unwrap();
+    let source_id: i64 = conn
+        .query_row("SELECT id FROM sources WHERE name=?1", [source], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let tx = conn.transaction().unwrap();
+    let fixture = complete_full_fixture();
+    assert!(
+        full_match::unchanged_full_rows(&tx, source_id, std::slice::from_ref(&fixture))
+            .unwrap()
+            .contains("exact-guid")
+    );
+    type FixtureChange = (&'static str, fn(&mut UserRecord));
+    let changes: [FixtureChange; 22] = [
+        ("usn", |r| r.usn_changed = Some(2)),
+        ("account", |r| r.sam_account_name = None),
+        ("first", |r| r.first_name = Some("Different".into())),
+        ("last", |r| r.last_name = Some("Different".into())),
+        ("middle", |r| r.middle_name = Some("Different".into())),
+        ("display", |r| r.display_name.push('X')),
+        ("sort", |r| r.sort_key.push('X')),
+        ("title", |r| r.title = None),
+        ("email", |r| r.email = Some(String::new())),
+        ("ip", |r| r.ip_phone = None),
+        ("external", |r| r.phone_external = None),
+        ("mobile", |r| r.phone_mobile = None),
+        ("pager", |r| r.pager = None),
+        ("manager", |r| r.manager = None),
+        ("manager guid", |r| r.manager_guid = None),
+        ("photo bytes", |r| r.photo = Some(vec![1, 2, 4])),
+        ("photo null", |r| r.photo = None),
+        ("company", |r| r.company = Some("other company".into())),
+        ("raw company", |r| {
+            r.company = Some("Fixture Company".into())
+        }),
+        ("raw department", |r| r.department = Some("IT".into())),
+        ("raw office", |r| r.office = Some("101".into())),
+        ("tokens", |r| r.tokens.push('X')),
+    ];
+    for (field, change) in changes {
+        let mut row = complete_full_fixture();
+        change(&mut row);
+        assert!(
+            full_match::unchanged_full_rows(&tx, source_id, &[row])
+                .unwrap()
+                .is_empty(),
+            "{field}"
+        );
+    }
+    assert!(
+        full_match::unchanged_full_rows(
+            &tx,
+            source_id,
+            &[complete_full_fixture(), complete_full_fixture()]
+        )
+        .unwrap()
+        .is_empty(),
+        "ambiguous duplicate GUID"
+    );
+}
+
+#[test]
+fn full_snapshot_repairs_missing_stale_and_duplicate_search_index_rows() {
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic directory";
+    let fixture = complete_full_fixture();
+    db.replace_org_users(source, std::slice::from_ref(&fixture))
+        .unwrap();
+    let (expected_hay, expected_phones) = write::substr_columns(&fixture);
+    for corruption in [
+        "DELETE FROM users_fts",
+        "UPDATE users_fts SET tokens='unexpectedtoken'",
+        "INSERT INTO users_fts(object_guid,display_name,department,company,title,email,tokens) SELECT object_guid,display_name,department,company,title,email,tokens FROM users_fts",
+        "DELETE FROM users_substr",
+        "UPDATE users_substr SET hay='incorrect'",
+        "UPDATE users_substr SET phones='9999'",
+        "INSERT INTO users_substr(object_guid,hay,phones) SELECT object_guid,hay,phones FROM users_substr",
+    ] {
+        db.conn_for_tests().lock().unwrap().execute_batch(corruption).unwrap();
+        db.replace_org_users(source, std::slice::from_ref(&fixture)).unwrap();
+        let conn = db.conn_for_tests().lock().unwrap();
+        let fts: (i64, String) = conn.query_row("SELECT count(*),tokens FROM users_fts", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        let substr: (i64, String, String) = conn.query_row("SELECT count(*),hay,phones FROM users_substr", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+        assert_eq!(fts, (1, fixture.tokens.clone()), "{corruption}");
+        assert_eq!(substr, (1, expected_hay.clone(), expected_phones.clone()), "{corruption}");
+    }
+}
+
+#[test]
+fn full_snapshot_skip_respects_shared_company_display_variant() {
+    let db = Db::open_in_memory().unwrap();
+    let source = "Synthetic directory";
+    let a = record("a", "Fixture Company", "First", "IT", "11");
+    let b = record("b", "fixture company", "Second", "IT", "22");
+    let rows = [a, b];
+    db.replace_org_users(source, &rows).unwrap();
+    let mut conn = db.conn_for_tests().lock().unwrap();
+    let source_id: i64 = conn
+        .query_row("SELECT id FROM sources WHERE name=?1", [source], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let tx = conn.transaction().unwrap();
+    let unchanged = full_match::unchanged_full_rows(&tx, source_id, &rows).unwrap();
+    assert_eq!(unchanged.len(), 2);
 }

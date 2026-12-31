@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 
 use crate::error::AppError;
 
+use super::full_match::unchanged_full_rows;
 use super::lookups::{resolve_lookup, resolve_org, source_kind, upsert_source};
 use super::model::{OrgSyncMeta, UserRecord};
 use super::{unix_now, Db};
@@ -77,7 +78,7 @@ impl Db {
         let tx = conn.transaction()?;
         {
             let source_id = upsert_source(&tx, organization, source_kind::EXTERNAL)?;
-            insert_users(&tx, source_id, users, now)?;
+            insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
             delete_vanished(&tx, source_id)?;
             tx.execute(
                 "DELETE FROM users WHERE source_id IN
@@ -112,7 +113,7 @@ impl Db {
             )?;
             for (organization, users) in sources {
                 let source_id = upsert_source(&tx, organization, source_kind::EXTERNAL)?;
-                insert_users(&tx, source_id, users, now)?;
+                insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
                 upsert_sync_meta(&tx, source_id, users.len(), None, true)?;
                 total += users.len();
             }
@@ -215,7 +216,7 @@ impl Db {
         let tx = conn.transaction()?;
         {
             let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
-            insert_users(&tx, source_id, users, now)?;
+            insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
             delete_vanished(&tx, source_id)?;
             cleanup_orphans(&tx)?;
             upsert_sync_meta(&tx, source_id, users.len(), max_usn(users), true)?;
@@ -242,7 +243,7 @@ impl Db {
         let tx = conn.transaction()?;
         let total = {
             let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
-            insert_users(&tx, source_id, users, now)?;
+            insert_users(&tx, source_id, users, now, RowUpdateMode::Delta)?;
             let total: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM users WHERE source_id = ?1",
                 [source_id],
@@ -263,9 +264,16 @@ impl Db {
 
 const INSERT_CHUNK_SIZE: usize = 2000;
 
-/// Inserts source records together with search indexes (FTS and
-/// trigram). Records unchanged by `uSNChanged` are not rewritten:
-/// a full LDAP selection must not rebuild the whole FTS every time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowUpdateMode {
+    FullSnapshot,
+    Delta,
+}
+
+/// Inserts source records together with search indexes (FTS and trigram).
+/// Only a delta can use the existing `uSNChanged` equality shortcut.
+/// Full selections require exact stored content and search indexes to match,
+/// since a different controller can assign the same USN to different data.
 ///
 /// Lookup values are resolved to ids once per unique value:
 /// thousands of employees in one department do not hammer the database.
@@ -277,6 +285,7 @@ fn insert_users(
     source_id: i64,
     users: &[UserRecord],
     now: i64,
+    mode: RowUpdateMode,
 ) -> Result<(), AppError> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS seen_guids (object_guid TEXT PRIMARY KEY);
@@ -321,30 +330,39 @@ fn insert_users(
     let mut org_cache = HashMap::new();
     let mut department_cache = HashMap::new();
     let mut location_cache = HashMap::new();
+    let unchanged_full = if mode == RowUpdateMode::FullSnapshot {
+        unchanged_full_rows(tx, source_id, users)?
+    } else {
+        HashSet::new()
+    };
 
     for chunk in users.chunks(INSERT_CHUNK_SIZE) {
         tx.execute("DELETE FROM chunk_guids", [])?;
         tx.execute("DELETE FROM chunk_changed", [])?;
         for user in chunk {
             insert_seen.execute(rusqlite::params![user.object_guid])?;
-            insert_chunk_guid.execute(rusqlite::params![user.object_guid])?;
+            if mode == RowUpdateMode::Delta {
+                insert_chunk_guid.execute(rusqlite::params![user.object_guid])?;
+            }
         }
 
-        let existing: HashMap<String, Option<i64>> = {
+        let mut existing: HashMap<String, Option<i64>> = HashMap::new();
+        if mode == RowUpdateMode::Delta {
             let rows =
                 select_existing.query_map([source_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            let mut map = HashMap::new();
             for row in rows {
                 let (guid, usn) = row?;
-                map.insert(guid, usn);
+                existing.insert(guid, usn);
             }
-            map
-        };
+        }
         let mut changed: HashSet<&str> = HashSet::new();
         for user in chunk {
-            let unchanged = match (existing.get(user.object_guid.as_str()), user.usn_changed) {
-                (Some(Some(previous)), Some(next)) => *previous == next,
-                _ => false,
+            let unchanged = match mode {
+                RowUpdateMode::FullSnapshot => unchanged_full.contains(user.object_guid.as_str()),
+                RowUpdateMode::Delta => matches!(
+                    (existing.get(user.object_guid.as_str()), user.usn_changed),
+                    (Some(Some(previous)), Some(next)) if *previous == next
+                ),
             };
             if !unchanged {
                 changed.insert(user.object_guid.as_str());
@@ -474,7 +492,7 @@ fn upsert_sync_meta(
 /// Trigram index columns: hay - text fields in lowercase
 /// (Unicode folding on the Rust side); phones - only phone digits,
 /// so tails are found regardless of formatting.
-fn substr_columns(user: &UserRecord) -> (String, String) {
+pub(super) fn substr_columns(user: &UserRecord) -> (String, String) {
     let hay = [
         user.display_name.as_str(),
         user.email.as_deref().unwrap_or_default(),

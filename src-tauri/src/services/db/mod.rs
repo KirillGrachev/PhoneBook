@@ -62,6 +62,7 @@ use crate::error::AppError;
 
 mod dedup;
 pub(crate) mod encryption;
+mod full_match;
 mod lookups;
 mod model;
 mod read;
