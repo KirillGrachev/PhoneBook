@@ -6,6 +6,8 @@ employee profiles, contact photos, QR vCards and vCard export. Built with Tauri
 
 - [Documentation](docs/README.md) — features, stack, setup and checks
 - [Deployment](docs/DEPLOYMENT.md) — embedded managed configuration
+- [Localization](docs/LOCALIZATION.md) - 35 application interface languages
+- [Installer languages](docs/INSTALLER_LOCALES.md) - Windows release packages
 - [Latest release](https://github.com/KirillGrachev/PhoneBook/releases/latest)
 - [Changelog](docs/CHANGELOG.md)
 
