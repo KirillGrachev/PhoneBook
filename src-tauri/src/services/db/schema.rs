@@ -143,6 +143,37 @@ CREATE TABLE IF NOT EXISTS sync_meta (
 );
 ";
 
+/// Additive extension to the existing v6 cache. A new user_version would make
+/// an older client recreate the whole cache. Legacy sync_meta writers must
+/// invalidate the extension, including on an equal or NULL cursor update.
+const CURSOR_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS ad_sync_state (
+    source_id INTEGER PRIMARY KEY REFERENCES sync_meta(source_id) ON DELETE CASCADE,
+    owner BLOB NOT NULL CHECK(typeof(owner)='blob' AND length(owner)=16),
+    identity BLOB NOT NULL CHECK(typeof(identity)='blob' AND length(identity)=32),
+    watermark INTEGER NOT NULL CHECK(typeof(watermark)='integer' AND watermark>=0),
+    algorithm INTEGER NOT NULL CHECK(algorithm=2)
+);
+CREATE TRIGGER IF NOT EXISTS invalidate_ad_cursor_insert AFTER INSERT ON sync_meta
+BEGIN DELETE FROM ad_sync_state WHERE source_id=NEW.source_id; END;
+CREATE TRIGGER IF NOT EXISTS invalidate_ad_cursor_update
+AFTER UPDATE OF last_usn,last_full_sync_at,last_count ON sync_meta
+BEGIN DELETE FROM ad_sync_state WHERE source_id=NEW.source_id; END;
+CREATE TRIGGER IF NOT EXISTS invalidate_ad_cursor_delete AFTER DELETE ON sync_meta
+BEGIN DELETE FROM ad_sync_state WHERE source_id=OLD.source_id; END;
+";
+
+fn ensure_cursor_schema(conn: &Connection) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(CURSOR_SCHEMA)?;
+    // A malformed extension is an error, never a reason to drop the base cache.
+    let _ = tx.prepare(
+        "SELECT source_id,owner,identity,watermark,algorithm FROM ad_sync_state LIMIT 0",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Structural schema self-check: key columns of the current version.
 ///
 /// A single `PRAGMA user_version` stamp is not a guarantee: the database could have been created
@@ -184,7 +215,7 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), AppError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let structure_ok = version == SCHEMA_VERSION && structure_matches(conn);
     if structure_ok {
-        return Ok(());
+        return ensure_cursor_schema(conn);
     }
     if version == SCHEMA_VERSION {
         warn!(
@@ -220,5 +251,5 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), AppError> {
         ));
     }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok(())
+    ensure_cursor_schema(conn)
 }

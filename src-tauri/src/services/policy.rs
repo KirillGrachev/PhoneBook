@@ -9,8 +9,7 @@ pub fn is_configured(org: &LdapOrgConfig) -> bool {
 }
 
 /// Whether background sync is needed:
-/// there are valid connections AND (the cache is empty OR any organization
-/// not synced / its cache is older than `sync_interval_hours`).
+/// there is a configured source whose last successful selection is missing or stale.
 pub fn needs_sync(db: &Db, config: &AppConfig) -> bool {
     if config.test_mode {
         return false;
@@ -23,25 +22,23 @@ pub fn needs_sync(db: &Db, config: &AppConfig) -> bool {
     if configured.is_empty() {
         return false;
     }
-    if db.count().unwrap_or(0) == 0 {
-        return true;
-    }
-
-    let interval_secs = i64::from(config.sync_interval_hours.clamp(1, 168)) * 3600;
     let metas = db.sync_meta().unwrap_or_default();
     let now = unix_now();
 
     configured.iter().any(|org| {
-        match metas
+        let last = metas
             .iter()
             .find(|meta| meta.organization == org.organization)
-        {
-            None => true,
-            Some(meta) => meta
-                .last_sync_at
-                .is_none_or(|synced_at| now.saturating_sub(synced_at) >= interval_secs),
-        }
+            .and_then(|meta| meta.last_sync_at);
+        organization_due(last, config.sync_interval_hours, now)
     })
+}
+
+/// A successful empty directory is still fresh. Evaluate each source on its
+/// own schedule so an offline neighbor cannot force repeated full selections.
+pub(crate) fn organization_due(last_sync: Option<i64>, interval_hours: u32, now: i64) -> bool {
+    let interval = i64::from(interval_hours.clamp(1, 168)) * 3600;
+    last_sync.is_none_or(|last| now.saturating_sub(last) >= interval)
 }
 
 #[cfg(test)]
@@ -102,6 +99,26 @@ mod tests {
         let db = Db::open_in_memory().expect("db");
         db.replace_org_users("Org", &[record("g1")]).expect("sync");
         assert!(!needs_sync(&db, &config_with_org("ldap://dc", "DC=x")));
+    }
+
+    #[test]
+    fn successful_empty_directory_is_fresh_and_due_is_per_source() {
+        let db = Db::open_in_memory().unwrap();
+        let mut config = config_with_org("ldap://dc", "DC=x");
+        config.sync_interval_hours = 1;
+        db.replace_org_users("Org", &[]).unwrap();
+        assert_eq!(db.count().unwrap(), 0);
+        assert!(!needs_sync(&db, &config));
+        let now = unix_now();
+        let fresh = db.sync_meta().unwrap()[0].last_sync_at;
+        assert!(!organization_due(fresh, 1, now));
+        assert!(organization_due(None, 1, now));
+        assert!(organization_due(Some(now - 3600), 1, now));
+        let mut other = config.ldap_configs[0].clone();
+        other.organization = "Offline neighbor".into();
+        config.ldap_configs.push(other);
+        assert!(needs_sync(&db, &config));
+        assert!(!organization_due(fresh, 1, now));
     }
 
     #[test]

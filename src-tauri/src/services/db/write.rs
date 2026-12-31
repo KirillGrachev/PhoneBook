@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::Transaction;
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::error::AppError;
+use crate::services::directory_cursor::{DirectoryCommit, DirectoryCursor};
 
 use super::full_match::unchanged_full_rows;
 use super::lookups::{resolve_lookup, resolve_org, source_kind, upsert_source};
@@ -18,24 +19,25 @@ impl Db {
     ///
     /// Retained for tests and single-org callers; the multi-org sync path
     /// uses [`replace_org_users_deferred`] instead.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn replace_org_users(
         &self,
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.replace_org_users_impl(source_org, users, true)
+        self.replace_org_users_impl(source_org, users, true, None)
     }
 
     /// Same as [`replace_org_users`] but skips persisting the in-memory SQLite
     /// cache to the encrypted container. Intended for batch sync runs that
     /// persist once at the end of a multi-organization cycle.
+    #[cfg(test)]
     pub(crate) fn replace_org_users_deferred(
         &self,
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.replace_org_users_impl(source_org, users, false)
+        self.replace_org_users_impl(source_org, users, false, None)
     }
 
     /// Applies the `uSNChanged` delta without removing disappeared records: deletions
@@ -43,24 +45,25 @@ impl Db {
     ///
     /// Retained for tests and single-org callers; the multi-org sync path
     /// uses [`merge_org_users_deferred`] instead.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn merge_org_users(
         &self,
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.merge_org_users_impl(source_org, users, true)
+        self.merge_org_users_impl(source_org, users, true, None)
     }
 
     /// Same as [`merge_org_users`] but skips persisting the in-memory SQLite
     /// cache to the encrypted container. Intended for batch sync runs that
     /// persist once at the end of a multi-organization cycle.
+    #[cfg(test)]
     pub(crate) fn merge_org_users_deferred(
         &self,
         source_org: &str,
         users: &[UserRecord],
     ) -> Result<usize, AppError> {
-        self.merge_org_users_impl(source_org, users, false)
+        self.merge_org_users_impl(source_org, users, false, None)
     }
 
     /// Fully replaces the external phone file cache
@@ -203,6 +206,32 @@ impl Db {
         Ok(out)
     }
 
+    /// Only v2 cursors are eligible. The legacy numeric field is intentionally
+    /// ignored even if it contains a plausible value.
+    pub(crate) fn directory_cursor(
+        &self,
+        source_org: &str,
+    ) -> Result<Option<DirectoryCursor>, AppError> {
+        let conn = self.lock();
+        read_directory_cursor(&conn, source_org)
+    }
+
+    /// The caller has completed and verified the entire LDAP selection and
+    /// holds the existing current-config commit guard. Rows and cursor share
+    /// one SQLite transaction; stale deltas fail before changing any row.
+    pub(crate) fn apply_directory_selection_deferred(
+        &self,
+        source_org: &str,
+        users: &[UserRecord],
+        selection: &DirectoryCommit,
+    ) -> Result<usize, AppError> {
+        if selection.full() {
+            self.replace_org_users_impl(source_org, users, false, Some(selection))
+        } else {
+            self.merge_org_users_impl(source_org, users, false, Some(selection))
+        }
+    }
+
     // ---- private helpers ----------------------------------------------------
 
     fn replace_org_users_impl(
@@ -210,6 +239,7 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
         flush: bool,
+        selection: Option<&DirectoryCommit>,
     ) -> Result<usize, AppError> {
         let mut conn = self.lock();
         let now = unix_now();
@@ -219,7 +249,15 @@ impl Db {
             insert_users(&tx, source_id, users, now, RowUpdateMode::FullSnapshot)?;
             delete_vanished(&tx, source_id)?;
             cleanup_orphans(&tx)?;
-            upsert_sync_meta(&tx, source_id, users.len(), max_usn(users), true)?;
+            let legacy_usn = if selection.is_none() {
+                max_usn(users)
+            } else {
+                None
+            };
+            upsert_sync_meta(&tx, source_id, users.len(), legacy_usn, true)?;
+            if let Some(selection) = selection {
+                persist_directory_cursor(&tx, source_id, selection.next.as_ref())?;
+            }
         }
         tx.commit()?;
         self.invalidate_search_cache();
@@ -237,19 +275,47 @@ impl Db {
         source_org: &str,
         users: &[UserRecord],
         flush: bool,
+        selection: Option<&DirectoryCommit>,
     ) -> Result<usize, AppError> {
         let mut conn = self.lock();
         let now = unix_now();
         let tx = conn.transaction()?;
         let total = {
             let source_id = upsert_source(&tx, source_org, source_kind::AD)?;
+            if let Some(selection) = selection {
+                let current = read_directory_cursor(&tx, source_org)?;
+                if current.as_ref() != selection.prior.as_ref()
+                    || !selection
+                        .prior
+                        .as_ref()
+                        .zip(selection.next.as_ref())
+                        .is_some_and(|(prior, next)| {
+                            prior.owner == next.owner
+                                && prior.identity == next.identity
+                                && next.watermark >= prior.watermark
+                                && selection.since().is_some()
+                        })
+                {
+                    return Err(AppError::LdapProtocol(
+                        "LDAP directory cursor changed before commit".into(),
+                    ));
+                }
+            }
             insert_users(&tx, source_id, users, now, RowUpdateMode::Delta)?;
             let total: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM users WHERE source_id = ?1",
                 [source_id],
                 |row| row.get(0),
             )?;
-            upsert_sync_meta(&tx, source_id, total as usize, max_usn(users), false)?;
+            let legacy_usn = if selection.is_none() {
+                max_usn(users)
+            } else {
+                None
+            };
+            upsert_sync_meta(&tx, source_id, total as usize, legacy_usn, false)?;
+            if let Some(selection) = selection {
+                persist_directory_cursor(&tx, source_id, selection.next.as_ref())?;
+            }
             total as usize
         };
         tx.commit()?;
@@ -260,6 +326,56 @@ impl Db {
         }
         Ok(total)
     }
+}
+
+fn read_directory_cursor(
+    conn: &Connection,
+    source_org: &str,
+) -> Result<Option<DirectoryCursor>, AppError> {
+    let row: Option<(Vec<u8>, Vec<u8>, i64)> = conn
+        .query_row(
+            "SELECT ad_sync_state.owner,ad_sync_state.identity,ad_sync_state.watermark
+         FROM ad_sync_state JOIN sync_meta USING(source_id)
+         JOIN sources ON sources.id=ad_sync_state.source_id
+         WHERE sources.name=?1 AND sources.kind='ad' AND sync_meta.last_usn IS NULL
+           AND ad_sync_state.algorithm=2",
+            [source_org],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(owner, identity, watermark)| {
+        (watermark >= 0).then_some(DirectoryCursor {
+            owner: owner.try_into().ok()?,
+            identity: identity.try_into().ok()?,
+            watermark,
+        })
+    }))
+}
+
+fn persist_directory_cursor(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    cursor: Option<&DirectoryCursor>,
+) -> Result<(), AppError> {
+    // The trigger removes any prior v2 state. Keep the legacy field NULL so
+    // a downgraded binary cannot consume the new algorithm's watermark.
+    tx.execute(
+        "UPDATE sync_meta SET last_usn=NULL WHERE source_id=?1",
+        [source_id],
+    )?;
+    if let Some(cursor) = cursor {
+        tx.execute(
+            "INSERT INTO ad_sync_state(source_id,owner,identity,watermark,algorithm)
+             VALUES (?1,?2,?3,?4,2)",
+            rusqlite::params![
+                source_id,
+                cursor.owner.as_slice(),
+                cursor.identity.as_slice(),
+                cursor.watermark
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 const INSERT_CHUNK_SIZE: usize = 2000;
