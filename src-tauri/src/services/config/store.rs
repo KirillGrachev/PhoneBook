@@ -370,6 +370,28 @@ impl ConfigStore {
         Ok(find_saved_identity(&current.ldap_configs, requested).cloned())
     }
 
+    /// Run a synchronous cache commit only while its captured connection is
+    /// still configured. Uses the same lock as save(), so a settings change
+    /// cannot slip between this check and the SQL transaction. The caller must
+    /// not perform network I/O or call back into ConfigStore under this lock.
+    pub(crate) fn with_current_sync_connection<T>(
+        dir: &Path,
+        requested: &LdapOrgConfig,
+        commit: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<Option<T>, AppError> {
+        let _guard = CONFIG_CREDENTIAL_LOCK
+            .lock()
+            .map_err(|_| AppError::Config("Configuration lock unavailable".into()))?;
+        let mut current = Self::load_from_disk(&Self::config_path(dir))?;
+        if let Some(profile) = super::embedded::profile() {
+            apply_managed(&mut current, profile);
+        }
+        if current.test_mode || find_saved_identity(&current.ldap_configs, requested).is_none() {
+            return Ok(None);
+        }
+        commit().map(Some)
+    }
+
     pub fn password_for_diagnostic(
         dir: &Path,
         org: LdapOrgInput,
@@ -731,6 +753,113 @@ mod tests {
         )
         .is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The managed profile is deliberately fixed and may replace the fixture
+    // connection, so this test uses the ordinary configurable build.
+    #[cfg(not(feature = "embedded-config"))]
+    #[tokio::test]
+    async fn stale_sync_completion_cannot_write_after_configuration_save() {
+        use crate::services::db::{Db, SearchParams, UserRecord};
+        use tokio::sync::oneshot;
+
+        // A simulated fetch owns only its snapshot while awaiting the gate;
+        // the settings save takes place before either successful rows or an
+        // error are committed. No network or real credential store is used.
+        for change in ["endpoint", "remove", "test-mode", "unrelated"] {
+            let dir = size_test_dir();
+            let saved = synthetic_connection();
+            let mut config = AppConfig::default();
+            config.ldap_configs.push(saved.clone());
+            ConfigStore::write_atomic(&dir.join(CONFIG_FILE), &config).unwrap();
+            let db = Db::open_in_memory().unwrap();
+            let task_db = db.clone();
+            let task_dir = dir.clone();
+            let task_org = saved.clone();
+            let (fetch_started, started) = oneshot::channel();
+            let (release_fetch, released) = oneshot::channel();
+            let completion = tokio::spawn(async move {
+                fetch_started.send(()).unwrap();
+                released.await.unwrap();
+                tokio::task::spawn_blocking(move || {
+                    let record = UserRecord {
+                        object_guid: "fixture-guid".into(),
+                        sam_account_name: None,
+                        first_name: None,
+                        last_name: None,
+                        middle_name: None,
+                        display_name: "Synthetic Contact".into(),
+                        sort_key: "synthetic contact".into(),
+                        title: None,
+                        department: None,
+                        company: None,
+                        office: None,
+                        email: Some("fixture@example.invalid".into()),
+                        ip_phone: None,
+                        phone_external: None,
+                        phone_mobile: None,
+                        manager: None,
+                        manager_guid: None,
+                        pager: None,
+                        usn_changed: Some(417),
+                        tokens: "synthetic fixture".into(),
+                        photo: None,
+                    };
+                    let result =
+                        ConfigStore::with_current_sync_connection(&task_dir, &task_org, || {
+                            task_db.replace_org_users_deferred(&task_org.organization, &[record])
+                        })
+                        .unwrap();
+                    let failure =
+                        ConfigStore::with_current_sync_connection(&task_dir, &task_org, || {
+                            task_db.set_sync_error_deferred(&task_org.organization, "fixture")
+                        })
+                        .unwrap();
+                    (result, failure)
+                })
+                .await
+                .unwrap()
+            });
+
+            started.await.unwrap();
+            let mut changed = saved.clone();
+            if change == "endpoint" {
+                changed.ldap_url = "ldaps://other.invalid".into();
+            }
+            let orgs = if change == "remove" {
+                vec![]
+            } else {
+                vec![changed]
+            };
+            let request: SaveConfigRequest = serde_json::from_value(serde_json::json!({
+                "ldapConfigs": orgs,
+                "testMode": change == "test-mode",
+                "theme": "light"
+            }))
+            .unwrap();
+            let save_dir = dir.clone();
+            tokio::task::spawn_blocking(move || ConfigStore::save(&save_dir, request))
+                .await
+                .unwrap()
+                .unwrap();
+            release_fetch.send(()).unwrap();
+            let (rows, failure) = completion.await.unwrap();
+            let metadata = db.sync_meta().unwrap();
+            if change == "unrelated" {
+                assert_eq!(rows, Some(1));
+                assert_eq!(failure, Some(()));
+                assert_eq!(metadata.len(), 1);
+                assert_eq!(metadata[0].last_usn, Some(417));
+                assert_eq!(db.search(SearchParams::default()).unwrap().total, 1);
+                assert_eq!(metadata[0].last_error.as_deref(), Some("fixture"));
+            } else {
+                assert_eq!(rows, None, "{change}");
+                assert_eq!(failure, None, "{change}");
+                assert!(metadata.is_empty(), "{change}");
+                assert_eq!(db.search(SearchParams::default()).unwrap().total, 0);
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
