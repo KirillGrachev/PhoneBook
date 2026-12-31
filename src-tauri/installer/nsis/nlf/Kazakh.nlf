@@ -1,0 +1,191 @@
+﻿# Header, don't edit
+NLF v6
+# Start editing here
+# Language ID
+1087
+# Font and size - dash (-) means default
+-
+-
+# Codepage - dash (-) means ASCII code page
+-
+# RTL - anything else than RTL means LTR
+-
+# Translation by ..... (any credits should go here)
+# ^Branding
+Nullsoft Install System %s
+# ^SetupCaption
+$(^Name) Орнату
+# ^UninstallCaption
+$(^Name) Орнуды жою
+# ^LicenseSubCaption
+: Лицензиялық келісім
+# ^ComponentsSubCaption
+: Орнату опциялары
+# ^DirSubCaption
+: Орнату қалтасы
+# ^InstallingSubCaption
+: Орнатылуда
+# ^CompletedSubCaption
+: Аяқталды
+# ^UnComponentsSubCaption
+: Орнатуды жою параметрлері
+# ^UnDirSubCaption
+: Орнудан бас тарту папкасы
+# ^ConfirmSubCaption
+: Растау
+# ^UninstallingSubCaption
+: Жойылуда
+# ^UnCompletedSubCaption
+: Аяқталды
+# ^BackBtn
+< &Артқа
+# ^NextBtn
+&Келесі >
+# ^AgreeBtn
+Мен &келісемін
+# ^AcceptBtn
+Лицензиялық келісімшарттың шарттарын &қабылдаймын
+# ^DontAcceptBtn
+Литцензиялық келісімнің шарттарын &қабылдамаймын
+# ^InstallBtn
+&Орнату
+# ^UninstallBtn
+&Өшіру
+# ^CancelBtn
+Бас тарту
+# ^CloseBtn
+&Жабу
+# ^BrowseBtn
+Шол&у...
+# ^ShowDetailsBtn
+Толық &мәліметтерді көрсету
+# ^ClickNext
+Жалғастыру үшін «Келесі» түймесін басыңыз.
+# ^ClickInstall
+Орнатуны бастау үшін Орнату батырмасын басыңыз.
+# ^ClickUninstall
+Алып тастауды бастау үшін Алып тастау батырмасын басыңыз.
+# ^Name
+Атауы
+# ^Completed
+Аяқталды
+# ^LicenseText
+$(^NameDA) орнату алдында лицензиялық келісіммен танысып шығыңыз. Келісімнің барлық шарттарын қабылдасаңыз, Келісемін батырмасын басыңыз.
+# ^LicenseTextCB
+$(^NameDA) орнату алдында лицензиялық келісіммен танысып шығыңыз. Келісімнің барлық шарттарын қабылдасаңыз, төмендегі белгілеу өрісін басыңыз. $_CLICK
+# ^LicenseTextRB
+$(^NameDA) орнату алдында лицензиялық келісіммен танысып шығыңыз. Келісімнің барлық шарттарын қабылдасаңыз, төмендегі бірінші нұсқаны таңдаңыз. $_CLICK
+# ^UnLicenseText
+$(^NameDA) өшіру алдында лицензиялық келісіммен танысып шығыңыз. Келісімнің барлық шарттарын қабылдасаңыз, Келісемін батырмасын басыңыз.
+# ^UnLicenseTextCB
+$(^NameDA) өшірілместен бұрын лицензиялық келісіммен танысыңыз. Келісімнің барлық шарттарын қабылдасаңыз, төмендегі белгілеу жәшігін белгілеңіз. $_CLICK
+# ^UnLicenseTextRB
+$(^NameDA) өшірілместен бұрын лицензиялық келісіммен танысыңыз. Келісімнің барлық шарттарын қабылдасаңыз, төмендегі бірінші нұсқаны таңдаңыз. $_CLICK
+# ^Custom
+Таңдамалы
+# ^ComponentsText
+Орнатқыңыз келетін компоненттерді белгілеңіз және орнатқыңыз келмейтін компоненттерден белгіні алыңыз. $_CLICK
+# ^ComponentsSubText1
+Орнату түрін таңдаңыз:
+# ^ComponentsSubText2_NoInstTypes
+Орнату үшін компоненттерді таңдаңыз:
+# ^ComponentsSubText2
+Немесе орнатқыңыз келетін қосымша компоненттерді таңдаңыз:
+# ^UnComponentsText
+Өшіргіңіз келетін компоненттерді белгілеңіз, ал өшіргіңіз келмейтін компоненттердің белгісін алыңыз. $_CLICK
+# ^UnComponentsSubText1
+Орнатуны жою түрін таңдаңыз:
+# ^UnComponentsSubText2_NoInstTypes
+Жою үшін компоненттерді таңдаңыз:
+# ^UnComponentsSubText2
+Немесе жою қалайтын қосымша компоненттерді таңдаңыз:
+# ^DirText
+Орнату баптауы $(^NameDA) келесі папкаға орнатады. Басқа папкаға орнату үшін «Шолу» батырмасын басып, басқа папканы таңдаңыз. $_CLICK
+# ^DirSubText
+Мақсат папкасы
+# ^DirBrowseText
+$(^NameDA) орнатылатын папканы таңдаңыз:
+# ^UnDirText
+Орнату бағдарламасы $(^NameDA) мына папкадан жояды. Басқа папкадан жою үшін Шолу батырмасын басып, басқа папканы таңдаңыз. $_CLICK
+# ^UnDirSubText
+""
+# ^UnDirBrowseText
+$(^NameDA) жойылатын папканы таңдаңыз:
+# ^SpaceAvailable
+"Қолжетімді орын: "
+# ^SpaceRequired
+"Қажетті орын: "
+# ^UninstallingText
+$(^NameDA) келесі қалтадан өшіріледі. $_CLICK
+# ^UninstallingSubText
+Мына жерден өшірілуде:
+# ^FileError
+Жазу үшін файлды ашу қатесі: \r\n\r\n$0\r\n\r\nЖаратылуды тоқтату үшін Abort батырмасын басыңыз,\r\nқайта көру үшін Retry, немесе \r\nбұл файлды өткізу үшін Ignore батырмасын басыңыз.
+# ^FileError_NoIgnore
+Жазу үшін файлды ашу қатесі: \r\n\r\n$0\r\n\r\nҚайта көру үшін Retry батырмасын басыңыз, немесе \r\nжаратылуды тоқтату үшін Cancel батырмасын басыңыз.
+# ^CantWrite
+"Жазу мүмкін болмады: "
+# ^CopyFailed
+Көшіру сәтсіз аяқталды
+# ^CopyTo
+"Көшіру: "
+# ^Registering
+"Тіркеу: "
+# ^Unregistering
+"Тіркеуден шығару: "
+# ^SymbolNotFound
+"Символ табылмады: "
+# ^CouldNotLoad
+"Жүктелмейді: "
+# ^CreateFolder
+"Қалта жасалуда: "
+# ^CreateShortcut
+"Қысқа жол жасалуда: "
+# ^CreatedUninstaller
+"Өшіру бағдарламасы жасалды: "
+# ^Delete
+"Файлды жою: "
+# ^DeleteOnReboot
+"Жүйені қайта қосу кезінде жою: "
+# ^ErrorCreatingShortcut
+"Қысқа жолды жасау қатесі: "
+# ^ErrorCreating
+"Жасау қатесі: "
+# ^ErrorDecompressing
+Деректерді ыдырату қатесі! Инсталлятор зақымданған ба?
+# ^ErrorRegistering
+DLL тіркеу қатесі
+# ^ExecShell
+"ExecShell: "
+# ^Exec
+"Орындау: "
+# ^Extract
+"Ашықталуда: "
+# ^ErrorWriting
+"Ашықталуда: файлға жазу кезінде қате пайда болды "
+# ^InvalidOpcode
+Орнатушы зақымданған: жарамсыз операция коды
+# ^NoOLE
+"Мына үшін OLE жоқ: "
+# ^OutputFolder
+"Шығу қалтасы: "
+# ^RemoveFolder
+"Қалтаны жою: "
+# ^RenameOnReboot
+"Жүйені қайта қосқанда атауын өзгерту: "
+# ^Rename
+"Атауын өзгерту: "
+# ^Skipped
+"Өткізілді: "
+# ^CopyDetails
+Толық мәліметтерді буферге көшіру
+# ^LogInstall
+Орнату барысын тіркеу
+# ^Byte
+Б
+# ^Kilo
+ К
+# ^Mega
+ М
+# ^Giga
+ Г

@@ -1,0 +1,137 @@
+{
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "languages": [
+          "Belarusian",
+          "Bulgarian",
+          "Czech",
+          "Danish",
+          "German",
+          "Greek",
+          "English",
+          "Spanish",
+          "Estonian",
+          "Finnish",
+          "French",
+          "Irish",
+          "Croatian",
+          "Hungarian",
+          "Armenian",
+          "Italian",
+          "Georgian",
+          "Lithuanian",
+          "Latvian",
+          "Dutch",
+          "Polish",
+          "Portuguese",
+          "Romanian",
+          "Russian",
+          "Slovak",
+          "Slovenian",
+          "Swedish",
+          "Ukrainian",
+          "Uzbek"
+        ],
+        "customLanguageFiles": {
+          "Belarusian": "installer/nsis/native/Belarusian.nsh",
+          "Czech": "installer/nsis/native/Czech.nsh",
+          "Danish": "installer/nsis/native/Danish.nsh",
+          "Armenian": "installer/nsis/native/Armenian.nsh",
+          "Slovak": "installer/nsis/native/Slovak.nsh",
+          "Slovenian": "installer/nsis/native/Slovenian.nsh",
+          "Greek": "installer/nsis/native/Greek.nsh",
+          "Estonian": "installer/nsis/native/Estonian.nsh",
+          "Finnish": "installer/nsis/native/Finnish.nsh",
+          "Irish": "installer/nsis/native/Irish.nsh",
+          "Croatian": "installer/nsis/native/Croatian.nsh",
+          "Hungarian": "installer/nsis/native/Hungarian.nsh",
+          "Georgian": "installer/nsis/native/Georgian.nsh",
+          "Lithuanian": "installer/nsis/native/Lithuanian.nsh",
+          "Latvian": "installer/nsis/native/Latvian.nsh",
+          "Romanian": "installer/nsis/native/Romanian.nsh",
+          "Uzbek": "installer/nsis/native/Uzbek.nsh",
+          "Bulgarian": "installer/nsis/native/Bulgarian.nsh"
+        },
+        "displayLanguageSelector": true
+      },
+      "wix": {
+        "language": {
+          "bg-BG": {
+            "localePath": "installer/wixui/bg-BG.wxl"
+          },
+          "cs-CZ": {
+            "localePath": "installer/wixui/cs-CZ.wxl"
+          },
+          "da-DK": {
+            "localePath": "installer/wixui/da-DK.wxl"
+          },
+          "de-DE": {
+            "localePath": "installer/wixui/de-DE.wxl"
+          },
+          "el-GR": {
+            "localePath": "installer/wixui/el-GR.wxl"
+          },
+          "en-US": {
+            "localePath": "installer/wixui/en-US.wxl"
+          },
+          "es-ES": {
+            "localePath": "installer/wixui/es-ES.wxl"
+          },
+          "et-EE": {
+            "localePath": "installer/wixui/et-EE.wxl"
+          },
+          "fi-FI": {
+            "localePath": "installer/wixui/fi-FI.wxl"
+          },
+          "fr-FR": {
+            "localePath": "installer/wixui/fr-FR.wxl"
+          },
+          "hr-HR": {
+            "localePath": "installer/wixui/hr-HR.wxl"
+          },
+          "hu-HU": {
+            "localePath": "installer/wixui/hu-HU.wxl"
+          },
+          "it-IT": {
+            "localePath": "installer/wixui/it-IT.wxl"
+          },
+          "lt-LT": {
+            "localePath": "installer/wixui/lt-LT.wxl"
+          },
+          "lv-LV": {
+            "localePath": "installer/wixui/lv-LV.wxl"
+          },
+          "nl-NL": {
+            "localePath": "installer/wixui/nl-NL.wxl"
+          },
+          "pl-PL": {
+            "localePath": "installer/wixui/pl-PL.wxl"
+          },
+          "pt-PT": {
+            "localePath": "installer/wixui/pt-PT.wxl"
+          },
+          "ro-RO": {
+            "localePath": "installer/wixui/ro-RO.wxl"
+          },
+          "ru-RU": {
+            "localePath": "installer/wixui/ru-RU.wxl"
+          },
+          "sk-SK": {
+            "localePath": "installer/wixui/sk-SK.wxl"
+          },
+          "sl-SI": {
+            "localePath": "installer/wixui/sl-SI.wxl"
+          },
+          "sv-SE": {
+            "localePath": "installer/wixui/sv-SE.wxl"
+          },
+          "uk-UA": {
+            "localePath": "installer/wixui/uk-UA.wxl"
+          }
+        },
+        "upgradeCode": "3886cc2b-c1d3-5c71-99f2-f896dba7eeB2"
+      }
+    }
+  }
+}

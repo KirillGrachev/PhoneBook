@@ -5,6 +5,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.40]
+
+### Security and correctness
+
+- Exchange imports reject oversized files before allocation and malformed UTF-8 before parsing.
+- Native configuration exchange and managed builds share the same validation contract, rejecting duplicate groups and invalid profiles without exposing raw input in errors.
+- Managed builds embed only the validated, normalized typed configuration, omitting unknown fields and preserving safe metadata within the size limit.
+- Migrated the Linux single-instance backend to zbus 6.11.1 through a pinned, documented Tauri source backport; removed obsolete advisory suppressions and scan the original vendored component identity. Native platform lifecycle checks run in CI.
+
+### Packaging
+
+- Windows releases provide 35 localized MSI installers, one unified English MSI, and one 35-language NSIS setup. The app interface remains Russian and English.
+- Release staging verifies installer locale metadata, version, byte-identical unified MSI, portable archive, signatures and uploaded checksums.
+
 ## [0.2.39]
 
 ### Security

@@ -40,3 +40,24 @@ toolchain. No Microsoft binaries are committed to this repository.
 
 The KMAruda logo and UI icons are project assets. Do not redistribute them
 as part of another product without permission.
+
+## Installer localization sources
+
+The localized installer source tables in src-tauri/installer/nsis and the
+11 supplemental WiX localization files originate from the companion
+KMAruda LAPS repository; the generic files retain existing translator
+credits, and product labels are adapted for PhoneBook. The original LAPS
+MIT copyright notice is retained in
+[src-tauri/installer/localization-source-license.txt](../src-tauri/installer/localization-source-license.txt).
+NSIS is distributed under its upstream zlib/libpng terms, and the stock
+WiX UI translations are supplied by the WiX Toolset used at build time.
+## Vendored Tauri single-instance backport
+
+The checked-in `tauri-plugin-single-instance` 2.5.5 source retains its
+Apache-2.0 and MIT license texts. The temporary Linux D-Bus port to zbus
+6.11.1 is attributed and pinned in
+[BACKPORT.md](../src-tauri/vendor/tauri-plugin-single-instance/BACKPORT.md).
+Its original upstream component identity is included in OSV scanning via
+`upstream.cdx.json`. The release's npm CycloneDX SBOM describes npm
+components; Rust dependency provenance is recorded in Cargo.lock and the
+vendored notice. It is not a complete native binary SBOM.

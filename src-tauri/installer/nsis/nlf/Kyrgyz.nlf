@@ -1,0 +1,191 @@
+﻿# Header, don't edit
+NLF v6
+# Start editing here
+# Language ID
+1088
+# Font and size - dash (-) means default
+-
+-
+# Codepage - dash (-) means ASCII code page
+-
+# RTL - anything else than RTL means LTR
+-
+# Translation by ..... (any credits should go here)
+# ^Branding
+Nullsoft Install System %s
+# ^SetupCaption
+$(^Name) Орнотуу
+# ^UninstallCaption
+$(^Name) Алып салуу
+# ^LicenseSubCaption
+Лицензиялык келишим
+# ^ComponentsSubCaption
+Орнотуу параметрлери
+# ^DirSubCaption
+: Орнотуу тескееси
+# ^InstallingSubCaption
+: Орнотулууда
+# ^CompletedSubCaption
+: Аякталды
+# ^UnComponentsSubCaption
+: Алып салуу параметрлери
+# ^UnDirSubCaption
+: Дөңгөктөө папкасы
+# ^ConfirmSubCaption
+: Ырастоо
+# ^UninstallingSubCaption
+: Дөңгөктөлүүдө
+# ^UnCompletedSubCaption
+: Аяктады
+# ^BackBtn
+< &Артка
+# ^NextBtn
+&Кийинки >
+# ^AgreeBtn
+Мен &макулмун
+# ^AcceptBtn
+Мен Лизензия Келишиминин шарттарын &кабыл алам
+# ^DontAcceptBtn
+Мен &лицензия келишиминин шарттарын кабыл албайм
+# ^InstallBtn
+&Орнотуу
+# ^UninstallBtn
+&Аюу
+# ^CancelBtn
+Жокко чыгаруу
+# ^CloseBtn
+&Жабуу
+# ^BrowseBtn
+Т&андоо...
+# ^ShowDetailsBtn
+Толук маалыматты &көрсөтүү
+# ^ClickNext
+Улантуу үчүн Кийинки баскычын басыңыз.
+# ^ClickInstall
+Орнотууну баштоо үчүн Орнотуу баскычын басыңыз.
+# ^ClickUninstall
+Алып салууну баштоо үчүн Алып салуу баскычын басыңыз.
+# ^Name
+Аты
+# ^Completed
+Аякталды
+# ^LicenseText
+$(^NameDA) орнотуудан мурун лицензиялык келишим менен таанышыңыз. Келишимдин бардык шарттарын кабыл алсаңыз, Мен макулмун баскычын басыңыз.
+# ^LicenseTextCB
+$(^NameDA) орнотуудан мурун лицензиялык келишим менен таанышыңыз. Келишимдин бардык шарттарын кабыл алсаңыз, төмөндөгү белгилоо кутучасын басыңыз. $_CLICK
+# ^LicenseTextRB
+$(^NameDA) орнотуудан мурун лицензиялык келишим менен таанышыңыз. Келишимдин бардык шарттарын кабыл алсаңыз, төмөндөгү биринчи вариантты тандаңыз. $_CLICK
+# ^UnLicenseText
+$(^NameDA) өчүрүүдөн мурун лицензиялык келишим менен таанышыңыз. Келишимдин бардык шарттарын кабыл алсаңыз, Мен макулмун баскычын басыңыз.
+# ^UnLicenseTextCB
+$(^NameDA) өчүрүүдөн мурун лицензиялык келишимди карап чыгыңыз. Келишимдин бардык шарттарын кабыл алсаңыз, төмөндөгү белги куутучусун басыңыз. $_CLICK
+# ^UnLicenseTextRB
+$(^NameDA) өчүрүүдөн мурун лицензиялык келишимди карап чыгыңыз. Эгерде сиз келишимдин бардык шарттарын кабыл алсаңыз, төмөндөгү биринчи вариантты тандаңыз. $_CLICK
+# ^Custom
+Атайын
+# ^ComponentsText
+Орноткуңуз келген компоненттерди белгилеп, орноткуңуз келбеген компоненттерди белгилебей коюңуз. $_CLICK
+# ^ComponentsSubText1
+Ортуунун түрүн тандаңыз:
+# ^ComponentsSubText2_NoInstTypes
+Ортууга керектүү компоненттерди тандаңыз:
+# ^ComponentsSubText2
+Же болбосо, ортууга каалаган кошумча компоненттерди тандаңыз:
+# ^UnComponentsText
+Өчүрүүнү каалаган компоненттерди белгилеп, өчүргүңүз келбегендеринин белгисин алыңыз. $_CLICK
+# ^UnComponentsSubText1
+Аюлдоо түрүн тандаңыз:
+# ^UnComponentsSubText2_NoInstTypes
+Аюлдоо керек болгон компоненттерди тандаңыз:
+# ^UnComponentsSubText2
+Же аюлдоону каалаган кошумча компоненттерди тандаңыз:
+# ^DirText
+Орнотуу $(^NameDA) төмөнкү папкага орнотулат. Башка папкага орнотуу үчүн Browse баскычын басып, башка папканы тандаңыз. $_CLICK
+# ^DirSubText
+Тейсиз папка
+# ^DirBrowseText
+$(^NameDA) тиң кайда орнотулаарын тандаңыз:
+# ^UnDirText
+Орнотуучу $(^NameDA) тиң ушул папкадан өчүрөт. Башка папкадан өчүрүү үчүн "Кароо" баскычын басып, башка папкаңызды тандаңыз. $_CLICK
+# ^UnDirSubText
+""
+# ^UnDirBrowseText
+$(^NameDA) тиң кайсы папкадан өчүрүлөрүн тандаңыз:
+# ^SpaceAvailable
+"Бар болгон боштук: "
+# ^SpaceRequired
+"Талап кылынган боштук: "
+# ^UninstallingText
+$(^NameDA) төмөнкү папкадан өчүрүлөт. $_CLICK
+# ^UninstallingSubText
+Мындан өчүрүлүүдө:
+# ^FileError
+Жазуу үчүн файлды ачууда ката: \r\n\r\n$0\r\n\r\nЖазууну токтотуу үчүн Abort баскычын басыңыз,\r\nRetry кайра аракет кылуу үчүн, же\r\nIgnore бул файлды өткөрүп жиберүү үчүн.
+# ^FileError_NoIgnore
+Жазуу үчүн файлды ачууда ката: \r\n\r\n$0\r\n\r\nКайра аракет кылуу үчүн Retry баскычын басыңыз, же\r\nCancel жазууну токтотуу үчүн.
+# ^CantWrite
+"Жазууга мүмкүн эмес: "
+# ^CopyFailed
+Көчүрүү ишке ашпады
+# ^CopyTo
+"Көчүрүлүүдө: "
+# ^Registering
+"Каттоо: "
+# ^Unregistering
+"Каттоодан алуу: "
+# ^SymbolNotFound
+"Символ табылган жок: "
+# ^CouldNotLoad
+"Жүктөлө алган жок: "
+# ^CreateFolder
+"Папка түзүү: "
+# ^CreateShortcut
+"Шилтеме түзүү: "
+# ^CreatedUninstaller
+"Деинсталлятор түзүлдү: "
+# ^Delete
+"Файлды өчүрүү: "
+# ^DeleteOnReboot
+"Кайра жүктөгөндө өчүрүү: "
+# ^ErrorCreatingShortcut
+"Шорткатты түзүүдө ката: "
+# ^ErrorCreating
+"Түзүүдө ката: "
+# ^ErrorDecompressing
+Маалыматтарды чыгарууда ката! Инсталлятор бузулганбы?
+# ^ErrorRegistering
+DLL каттоодо ката кетти
+# ^ExecShell
+"ExecShell: "
+# ^Exec
+"Аткаруу: "
+# ^Extract
+"Чыгаруу: "
+# ^ErrorWriting
+"Чыгаруу: файлга жазууда ката "
+# ^InvalidOpcode
+Орнотууч бузулган: жараксыз opcode
+# ^NoOLE
+"OLE жок: "
+# ^OutputFolder
+"Чыгуу папкасы: "
+# ^RemoveFolder
+"Папканы өчүрүү: "
+# ^RenameOnReboot
+"Кайра жүктөгөндө атын өзгөртүү: "
+# ^Rename
+"Атын өзгөртүү: "
+# ^Skipped
+"Өткөрүлүп коюлду: "
+# ^CopyDetails
+Маалыматтарды алмашуу буферине көчүрүү
+# ^LogInstall
+Орнотуу процессин каттоо
+# ^Byte
+B
+# ^Kilo
+ K
+# ^Mega
+ M
+# ^Giga
+ G
